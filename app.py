@@ -47,7 +47,12 @@ def missing_by_column(df: pd.DataFrame) -> pd.Series:
 def load_csv(source):
     """Read a CSV and return (DataFrame, error message)."""
     try:
-        df = pd.read_csv(source)
+        try:
+            df = pd.read_csv(source, dtype=str)  # text first, so zip codes keep leading zeros
+        except UnicodeDecodeError:  # Excel on Windows often saves CSVs as latin-1
+            if hasattr(source, "seek"):
+                source.seek(0)
+            df = pd.read_csv(source, dtype=str, encoding="latin-1")
     except pd.errors.EmptyDataError:
         return None, "The file is empty."
     except Exception as e:  # bad encoding, broken quotes, not a CSV
@@ -147,27 +152,43 @@ with st.expander("Preview raw data"):
 
 # ---------- add a rule ----------
 
+df_typed, _ = fix_data_types(df_raw)  # rules see the same types the checks will see
+
 with st.expander("➕ Add a validation rule"):
     r1, r2 = st.columns(2)
-    rule_col = r1.selectbox("Column", df_raw.columns, key="rule_col")
     rule_type = r2.selectbox("Rule", RULE_TYPES, format_func=RULE_LABELS.get, key="rule_type")
-    new_rule = {"column": rule_col, "type": rule_type}
     if rule_type == "range":
+        column_choices = [c for c in df_typed.columns
+                          if pd.api.types.is_numeric_dtype(df_typed[c]) and not pd.api.types.is_bool_dtype(df_typed[c])]
+    else:
+        column_choices = list(df_typed.columns)
+    rule_col = r1.selectbox("Column", column_choices, key="rule_col")
+    new_rule = {"column": rule_col, "type": rule_type}
+    valid = rule_col is not None
+    if not valid:
+        st.caption("This file has no number columns for a range rule.")
+    elif rule_type == "range":
         m1, m2 = st.columns(2)
-        new_rule["min"] = m1.number_input("Min", value=0.0, key="rule_min")
-        new_rule["max"] = m2.number_input("Max", value=100.0, key="rule_max")
+        new_rule["min"] = m1.number_input("Min", value=float(df_typed[rule_col].min()), key="rule_min")
+        new_rule["max"] = m2.number_input("Max", value=float(df_typed[rule_col].max()), key="rule_max")
+        if new_rule["min"] > new_rule["max"]:
+            st.error("Min must be smaller than max.")
+            valid = False
     elif rule_type == "allowed_values":
-        options = df_raw[rule_col].dropna().unique().tolist()  # keep numbers as numbers
+        options = [v.item() if hasattr(v, "item") else v for v in df_typed[rule_col].dropna().unique()]
         try:
             options = sorted(options)
         except TypeError:  # mixed types cannot be sorted
             pass
         new_rule["values"] = st.multiselect("Allowed values", options, default=options[:20], key="rule_values")
-    if st.button("Add rule"):
+    if st.button("Add rule", disabled=not valid):
         st.session_state.rules.append(new_rule)
         st.rerun()
 
 # ---------- run ----------
+
+settings = json.dumps([source, user_instructions.strip(), st.session_state.rules, model_name, max_retries],
+                      default=str, sort_keys=True)
 
 if st.button("🧹 Clean Data", type="primary", disabled=not has_key):
     with st.status("Cleaning...", expanded=True) as status:
@@ -178,7 +199,7 @@ if st.button("🧹 Clean Data", type="primary", disabled=not has_key):
             agent = LightweightDataCleaningAgent(model=ChatOpenAI(model=model_name, temperature=0), log=True)
             agent.invoke_agent(
                 data_raw=df_raw,
-                user_instructions=user_instructions or None,
+                user_instructions=user_instructions.strip() or None,
                 validation_rules=st.session_state.rules,
                 max_retries=max_retries,
             )
@@ -190,10 +211,11 @@ if st.button("🧹 Clean Data", type="primary", disabled=not has_key):
                 "type_changes": agent.get_data_type_changes(),
                 "plan": agent.get_imputation_plan(),
                 "report": agent.get_validation_report(),
+                "settings": settings,
             }
             status.update(label="Finished", state="complete")
         except Exception as e:  # network, bad key, rate limit, unexpected bugs
-            st.session_state.result = {"crash": str(e)}
+            st.session_state.result = {"crash": str(e), "settings": settings}
             status.update(label="Failed", state="error")
 
 result = st.session_state.get("result")
@@ -202,9 +224,12 @@ if not result:
 
 # ---------- after: results ----------
 
+if result.get("settings") != settings:
+    st.info("You changed the data, rules or settings since this run. Click Clean Data again to update the results below.")
+
 if "crash" in result:
     st.error(f"The agent stopped with an error: {result['crash']}")
-    st.info("Check your OpenAI key and internet connection, then try again.")
+    st.info("If this mentions authentication or connection, check your OpenAI key and internet, then try again.")
     st.stop()
 
 df_clean = result["cleaned"]
@@ -279,7 +304,10 @@ with tab_charts:
         pick = st.selectbox("Compare a number column", numeric)
         b, a = st.columns(2)
         b.caption("Before")
-        b.dataframe(fix_data_types(df_raw)[0][pick].describe().round(2))
+        if pick in df_typed.columns:
+            b.dataframe(df_typed[pick].describe().round(2))
+        else:
+            b.caption("This column was created during cleaning.")
         a.caption("After")
         a.dataframe(df_clean[pick].describe().round(2))
 

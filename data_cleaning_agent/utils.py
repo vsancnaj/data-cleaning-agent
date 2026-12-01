@@ -50,6 +50,42 @@ def get_dataframe_summary(df: pd.DataFrame) -> str:
     return summary.strip()
 
 
+NUMBER_PATTERN = re.compile(
+    r"^[-+]?\$?(\d{1,3}(,\d{3})+|\d+)(\.\d+)?%?$"  # 50000, $50,000, 1,250.75, 45%, -3.2
+)
+LEADING_ZERO = re.compile(r"^0\d")  # zip codes and IDs like 02134 or 0001
+DAY_MONTH = re.compile(r"^(\d{1,2})[/.-](\d{1,2})[/.-]\d{2,4}")
+
+
+def _to_number(text: pd.Series):
+    """Convert strings like "$1,250.50" or "45%" to numbers. Anything else becomes NaN."""
+    valid = text.str.match(NUMBER_PATTERN)
+    cleaned = text.where(valid).str.replace(r"[$,%]", "", regex=True)
+    return pd.to_numeric(cleaned, errors="coerce")
+
+
+def _date_order(text: pd.Series):
+    """
+    Decide if dates like 03/04/2020 are day-first or month-first.
+
+    Returns True (day first), False (month first), or None (cannot tell, so do not convert).
+    """
+    parts = text.str.extract(DAY_MONTH).dropna().astype(int)
+    if parts.empty:
+        return False  # only ISO dates like 2020-03-04, order does not matter
+    first_over_12 = (parts[0] > 12).any()
+    second_over_12 = (parts[1] > 12).any()
+    if first_over_12 and second_over_12:
+        return None  # both orders appear: the column is inconsistent
+    if first_over_12:
+        return True
+    if second_over_12:
+        return False
+    if (parts[0] == parts[1]).all():
+        return False  # 05/05/2020 reads the same both ways
+    return None  # every date fits both orders
+
+
 def fix_data_types(df: pd.DataFrame, min_share: float = 0.9):
     """
     Turn text columns that really hold numbers or dates into real numbers or dates.
@@ -57,11 +93,15 @@ def fix_data_types(df: pd.DataFrame, min_share: float = 0.9):
     Plain Python, so it does the same thing on every run (the LLM does not).
     A text column is converted only when at least `min_share` of its filled
     cells convert. Names, categories and free text are left alone.
+    - Numbers: "$50,000", "1,250.75", "45%" (percent stays 0-100).
+      Values with leading zeros (zip codes, IDs like 0001) stay text.
+    - Dates: mixed formats are fine. For dates like 03/04/2020 the day/month
+      order is worked out from the column; if it cannot be told, the column stays text.
 
     Returns
     -------
     (pd.DataFrame, list of str)
-        The fixed copy, and one plain-English line per column that changed.
+        The fixed copy, and one plain-English line per column that changed or was skipped.
     """
     df = df.copy()
     changes = []
@@ -73,24 +113,37 @@ def fix_data_types(df: pd.DataFrame, min_share: float = 0.9):
             continue
         text = df.loc[filled, col].astype(str).str.strip()
 
-        # Numbers stored as text, like "$50,000"
-        numbers = pd.to_numeric(text.str.replace(r"[$,\s]", "", regex=True), errors="coerce")
+        # Numbers stored as text
+        numbers = _to_number(text)
         if numbers.notna().mean() >= min_share:
+            if text.str.match(LEADING_ZERO).any():
+                changes.append(f"{col}: kept as text (leading zeros, like a zip code or ID)")
+                continue
             new_col = pd.Series(float("nan"), index=df.index, dtype="float64")
             new_col[filled] = numbers
             df[col] = new_col
+            kind = "percent number (0-100)" if text.str.endswith("%").any() else "number"
             lost = int(numbers.isna().sum())
-            changes.append(f"{col}: text -> number" + (f" ({lost} unreadable cells became blank)" if lost else ""))
+            changes.append(f"{col}: text -> {kind}" + (f" ({lost} unreadable cells became blank)" if lost else ""))
             continue
 
-        # Dates stored as text, like "2021-03-15" or "03/22/2019"
+        # Dates stored as text
         dates = pd.to_datetime(text, errors="coerce", format="mixed")
         if dates.notna().mean() >= min_share:
-            new_col = pd.Series(pd.NaT, index=df.index, dtype="datetime64[ns]")
+            day_first = _date_order(text)
+            if day_first is None:
+                changes.append(f"{col}: kept as text (dates like 03/04 could be March 4 or April 3)")
+                continue
+            dates = pd.to_datetime(text, errors="coerce", format="mixed", dayfirst=day_first)
+            if not pd.api.types.is_datetime64_any_dtype(dates):  # mixed time zones
+                changes.append(f"{col}: kept as text (mixed time zones)")
+                continue
+            new_col = pd.Series(pd.NaT, index=df.index, dtype=dates.dtype)
             new_col[filled] = dates
             df[col] = new_col
+            order = " (day first)" if day_first else ""
             lost = int(dates.isna().sum())
-            changes.append(f"{col}: text -> date" + (f" ({lost} unreadable cells became blank)" if lost else ""))
+            changes.append(f"{col}: text -> date{order}" + (f" ({lost} unreadable cells became blank)" if lost else ""))
 
     return df, changes
 
@@ -102,8 +155,8 @@ def choose_imputation(df: pd.DataFrame, max_missing: float = 0.4):
     Plain Python, so the choice is the same on every run and can be checked.
     - Numbers: median if the column has outliers or is lopsided (skewed), otherwise mean.
       Outliers use the IQR rule: below Q1 - 1.5*IQR or above Q3 + 1.5*IQR.
-    - Text: mode (most common value). If 90%+ of values are unique (names, IDs),
-      copying another row's value would be wrong, so blanks become "Unknown".
+    - Text: mode (most common value). If 90%+ of values are unique (names, emails, IDs),
+      copying another row's value would invent data, so blanks stay blank.
     - Dates: left blank. We never invent a date.
     Columns over `max_missing` are skipped, because they will be dropped.
 
@@ -134,11 +187,12 @@ def choose_imputation(df: pd.DataFrame, max_missing: float = 0.4):
                 plan[col] = {"method": "mean", "value": float(values.mean()),
                              "reason": "no outliers, so the average is fine"}
         else:
-            if values.nunique() >= 0.9 * len(values):
-                plan[col] = {"method": "constant", "value": "Unknown",
-                             "reason": "mostly unique values (like names), so copying another row would be wrong"}
+            if len(values) >= 10 and values.nunique() >= 0.9 * len(values):
+                plan[col] = {"method": "leave_blank", "value": None,
+                             "reason": "almost every value is unique (like names or emails), so filling would invent data"}
             else:
-                plan[col] = {"method": "mode", "value": values.mode().iloc[0],
+                value = values.mode().iloc[0]
+                plan[col] = {"method": "mode", "value": value.item() if hasattr(value, "item") else value,
                              "reason": "most common value for a category"}
     return plan
 
@@ -156,44 +210,48 @@ def format_imputation_plan(plan: dict) -> str:
     return "\n".join(lines)
 
 
-def _decimals_used(values: pd.Series, max_decimals: int = 6) -> int:
-    """How many decimals a column of numbers really uses (50000 -> 0, 4.5 -> 1)."""
+def decimals_used(values: pd.Series, max_decimals: int = 10) -> int:
+    """How many decimals a column of numbers really uses (50000 -> 0, 4.5 -> 1, 0.0000002 -> 7)."""
     for d in range(max_decimals + 1):
-        scaled = values * (10 ** d)
-        if (scaled - scaled.round()).abs().max() < 1e-6:
+        scaled = values.astype(float) * (10 ** d)
+        if ((scaled - scaled.round()).abs() <= 1e-9 * scaled.abs() + 1e-12).all():
             return d
     return max_decimals
 
 
 def round_like_original(cleaned: pd.DataFrame, original: pd.DataFrame) -> pd.DataFrame:
     """
-    Round each number column to the decimals its original values used.
+    Round only the cells that were blank and got filled, to the decimals the column used.
 
     Filling blanks with the mean creates values like age 33.06 or salary
-    58423.913. If every original age was a whole number, the cleaned ages
-    become whole numbers too.
+    58423.913. If every original age was a whole number, the filled ages
+    become whole numbers too. Cells that were already filled are never touched,
+    so a user's own transformation (like scaling) is kept.
     """
     cleaned = cleaned.copy()
+    if not cleaned.index.isin(original.index).all():
+        return cleaned  # rows were relabelled; we cannot tell which cells were filled
     for col in cleaned.columns:
         if col not in original.columns:
             continue
-        # Dates: if the original dates had no time of day, drop any time the filling created
+        filled_rows = original.index[original[col].isna()].intersection(cleaned.index)
+        # Dates: if the original dates had no time of day, drop the time the filling created
         if pd.api.types.is_datetime64_any_dtype(cleaned[col]) and pd.api.types.is_datetime64_any_dtype(original[col]):
             ref = original[col].dropna()
-            if not ref.empty and (ref == ref.dt.normalize()).all():
-                cleaned[col] = cleaned[col].dt.normalize()
+            if not ref.empty and (ref == ref.dt.normalize()).all() and len(filled_rows):
+                cleaned.loc[filled_rows, col] = cleaned.loc[filled_rows, col].dt.normalize()
             continue
         if not pd.api.types.is_numeric_dtype(cleaned[col]) or pd.api.types.is_bool_dtype(cleaned[col]):
             continue
         reference = original[col].dropna()
         if reference.empty or not pd.api.types.is_numeric_dtype(reference):
             continue
-        decimals = _decimals_used(reference)
-        if decimals == 0:
-            rounded = cleaned[col].round()
-            cleaned[col] = rounded.astype("int64") if rounded.notna().all() else rounded.astype("Int64")
-        else:
-            cleaned[col] = cleaned[col].round(decimals)
+        decimals = decimals_used(reference)
+        if len(filled_rows):
+            cleaned.loc[filled_rows, col] = cleaned.loc[filled_rows, col].round(decimals)
+        # Whole-number columns become integers (age 33, not 33.0), if nothing else changed that
+        if decimals == 0 and cleaned[col].notna().all() and (cleaned[col] % 1 == 0).all():
+            cleaned[col] = cleaned[col].astype("int64")
     return cleaned
 
 

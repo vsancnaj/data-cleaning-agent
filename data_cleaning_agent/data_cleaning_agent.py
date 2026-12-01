@@ -264,13 +264,13 @@ def make_lightweight_data_cleaning_agent(
         """
         logger.info("Validating cleaned data")
         cleaned = state.get("data_cleaned")
-        if cleaned is None:  # the code itself failed; the error is already set
-            return {}
+        if cleaned is None:  # the code itself failed; the error is already set. Clear old results.
+            return {"validation_issues": [], "rule_results": []}
         before = pd.DataFrame.from_dict(state.get("data_typed"))
         after = pd.DataFrame.from_dict(cleaned)
         issues = check_cleaning(
             before, after,
-            strict_columns=not state.get("user_instructions"),
+            strict=not (state.get("user_instructions") or "").strip(),
             imputation_plan=state.get("imputation_plan"),
         )
         rule_results = check_rules(after, state.get("validation_rules"))
