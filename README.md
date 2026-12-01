@@ -47,13 +47,15 @@ The goal: the clean file has **no blank cells, no duplicate rows and no impossib
 | Column | Range | Example caught |
 |---|---|---|
 | Named like age | 0 to 120 | age 250, 420 |
-| Named like percent | 0 to 100 | |
-| Named like rating, score, grade, exam | The scale most values fit (1 to 5, 1 to 10 or 0 to 100) | rating 7 or 50 on a 1 to 5 scale, a midterm of 850 or -5 |
+| Named like percent (not a change, growth or margin, which can be negative or over 100) | 0 to 100 | |
+| Named like rating, score, grade, exam, midterm, quiz (whole words: `upgrade_cost` is not a grade) | The smallest scale (1 to 5, 1 to 10 or 0 to 100) with only a few values outside it | rating 7 or 50 on a 1 to 5 scale, a midterm of 850 |
 | Any number column | "No value" codes like -999 or 9999999, when far from the rest | temp -999, price 9,999,999 |
 
 Big but possible numbers (a 2,300 temperature, a $1,250 product) are kept and flagged, because only the user knows if they are mistakes.
 
-**Copies:** rows that are copies except for blank cells (the same person twice, once with a missing age) become one row, keeping the most complete one. The LLM removes exact copies.
+A range only applies when just a few values fall outside it. If many do (8, 9 and 10 on what looked like a 1 to 5 scale), the real scale is bigger, so nothing is touched. A real 0 is never called a typo.
+
+**Copies:** the same record entered twice, once with blank cells (Grace Lee twice, once without her age), becomes one row, keeping the fuller one. This only happens when the rows match on an identifying column (a name, email or ID that is almost always unique) and exactly one fuller row matches. Without one, matching rows can be real separate records (two coffees bought by Ann), so both stay. Completely empty rows are removed. The LLM removes exact copies.
 
 **Every blank gets filled.** Python picks the method per column and explains why:
 
@@ -138,7 +140,7 @@ validate (Python)  ──check fails──→───────────�
 | `data_cleaning_agent/utils.py` | Type fixing, fill plan, rounding, running and fixing LLM code |
 | `data_cleaning_agent/validation.py` | Built-in checks, unusual-value flags, custom rules (API) |
 | `app.py` | Streamlit interface |
-| `tests/test_agent.py` | 32 tests, using a fake LLM (free, no API key) |
+| `tests/test_agent.py` | 34 tests, using a fake LLM (free, no API key) |
 | `data/sample_data.csv` | Employee sample from the starter |
 | `data/messy_test_data.csv` | My test file: $ amounts, mixed dates, a 50% empty column, an impossible age |
 
@@ -147,7 +149,7 @@ validate (Python)  ──check fails──→───────────�
 - **Live runs:** each feature was run 3 times on 2 files with gpt-4o-mini, because the LLM writes different code each time.
 - **Held-out data:** separate reviewers made 7 messy files I never saw (retail orders, weather stations, a survey, hospital visits, products, grades, sensors), wrote the right answers first, then tested the agent. This found the leading-zero, day/month, invented-category and spelling bugs, which are now fixed.
 - **Independent code review** of every change.
-- **Automated tests:** `poetry run pytest` (32 tests, free).
+- **Automated tests:** `poetry run pytest` (34 tests, free).
 
 ## Setup
 

@@ -178,8 +178,9 @@ st.caption("Python checks the clean data after the AI's code runs. A failed chec
 real = standardize_text(fix_data_types(df_raw)[0])[0]  # the raw data tidied like the agent does, so it can be compared
 blank_left = int(df_clean.isna().sum().sum())
 dup_left = int(df_clean.duplicated().sum())
-typo_lines = [c for c in result["type_changes"] if "impossible value" in c or "for 'no value'" in c]
-same_person = find_possible_duplicate_people(df_clean)
+typo_lines = [c for c in result["type_changes"] if ("impossible value" in c or "for 'no value'" in c)
+              and c.split(":")[0] in df_clean.columns]
+same_person, people_cols = find_possible_duplicate_people(df_clean)
 unusual = find_outliers(fix_impossible_values(real)[0][[c for c in df_clean.columns if c in real.columns]])
 unusual = [o for o in unusual if not PERSONAL.search(str(o["column"]))]
 code_fails = [i for i in result["issues"] if i["severity"] == "fail"]
@@ -191,7 +192,8 @@ def check(ok: bool, text: str, warn: bool = False):
 
 check(blank_left == 0, "No blank cells left." if blank_left == 0 else f"{blank_left} blank cells are still in the data.")
 check(dup_left == 0, "No duplicate rows." if dup_left == 0 else f"{dup_left} duplicate rows are still in the data.")
-check(not same_person, "No name, email or ID appears twice." if not same_person else
+check(not same_person, (f"No name, email or ID appears twice (checked: {', '.join(people_cols)})." if people_cols else
+      "No name, email or ID column to check for repeated people.") if not same_person else
       "Same name, email or ID on more than one row, with different details. Kept, because two people can share a "
       "name; check these: " + ", ".join(f"**{d['value']}** ({d['rows']} rows)" for d in same_person[:8]), warn=True)
 check(True, "Impossible values fixed: " + "; ".join(typo_lines) + "." if typo_lines else

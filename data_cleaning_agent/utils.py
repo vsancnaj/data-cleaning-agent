@@ -59,7 +59,7 @@ TIME_ONLY = re.compile(r"^\d{1,2}:\d{2}(:\d{2})?\s*([AaPp][Mm])?$")  # 10:30, 10
 ID_NAME = re.compile(r"(^|[^a-z])(id|sku|zip)([^a-z]|$)", re.IGNORECASE)  # id, emp_id, "Order ID", sku
 CAMEL_ID = re.compile(r"[a-z](Id|ID)$")  # userId, orderID (case matters: "paid" is not an ID)
 # Text that means "no value". pandas already treats "", "NA", "N/A", "null", "None", "NaN" as blank on load.
-BLANK_MARKERS = ["-", "--", "?", "n.a.", "N.A."]
+BLANK_MARKERS = ["-", "--", "?", "n.a.", "N.A.", "Null"]
 DAY_MONTH = re.compile(r"^(\d{1,2})[/.-](\d{1,2})[/.-]\d{2,4}")
 
 
@@ -189,8 +189,9 @@ def standardize_text(df: pd.DataFrame):
         counts = pd.DataFrame({"key": key, "text": text}).dropna().value_counts(sort=False)
         best = {}
         for (k, t), n in counts.items():
-            if k not in best or n > best[k][1]:
-                best[k] = (t, n)
+            nice = t == t.title() or (t != t.lower() and t != t.upper())  # "New York" over "NEW YORK" on a tie
+            if k not in best or (n, nice) > (best[k][1], best[k][2]):
+                best[k] = (t, n, nice)
         unified = key.map(lambda k: best[k][0] if k in best else None)
         has_digit = text.fillna("").str.contains(r"\d")
         unified = unified.where(~has_digit, text)  # codes like aB12 keep their exact spelling
@@ -206,23 +207,33 @@ def standardize_text(df: pd.DataFrame):
     return df, changes
 
 
-RANGE_BY_NAME = [  # (pattern in the column name, lowest, highest): limits nobody can be outside
-    (re.compile(r"(^|[^a-z])age([^a-z]|$)", re.IGNORECASE), 0, 120),
-    (re.compile(r"percent|pct|%", re.IGNORECASE), 0, 100),
-]
-SCALE_NAME = re.compile(r"rating|score|stars|grade|satisfaction|exam|midterm|final|test|quiz", re.IGNORECASE)
+def _word(*words):
+    """Match whole words in a column name: 'rating' in 'Rating' or 'user_rating', not 'grade' in 'upgrade_cost'."""
+    return re.compile(r"(^|[^a-z])(" + "|".join(words) + r")s?([^a-z]|$)", re.IGNORECASE)
+
+
+AGE_NAME = _word("age")
+PERCENT_NAME = re.compile(r"percent|pct|%", re.IGNORECASE)
+CHANGE_NAME = re.compile(r"change|growth|diff|delta|margin|return|var", re.IGNORECASE)  # can be negative or over 100
+SCALE_NAME = _word("rating", "score", "stars", "grade", "satisfaction", "exam", "midterm", "quiz")
 NO_VALUE_CODE = re.compile(r"^-?9{3,}(\.0+)?$")  # -999, 9999, 9999999: codes for "no value", not numbers
 
 
 def _valid_range(col_name: str, values: pd.Series):
     """Work out the range a column must be in, or None. Rating-like columns use the scale most values fit (1-5, 1-10, 0-100)."""
-    for pattern, low, high in RANGE_BY_NAME:
-        if pattern.search(str(col_name)):
-            return low, high
-    if SCALE_NAME.search(str(col_name)) and (values >= 0).mean() >= 0.8:
+    name = str(col_name)
+    # A scale only counts when just a few values fall outside it: those are typos.
+    # If many do (8, 9 and 10 on what looked like 1 to 5), the scale is bigger.
+    few = max(2, int(0.05 * len(values)))
+    if AGE_NAME.search(name) and ((values < 0) | (values > 120)).sum() <= few:
+        return 0, 120
+    if PERCENT_NAME.search(name) and not CHANGE_NAME.search(name) and ((values < 0) | (values > 100)).sum() <= few:
+        return 0, 100
+    if SCALE_NAME.search(name):
         for high in (5, 10, 100):
-            if ((values >= 0) & (values <= high)).mean() >= 0.8:  # most values fit; the rest are typos
-                return (1 if (values >= 1).mean() >= 0.8 and high <= 10 else 0), high
+            low = 1 if high <= 10 and values.min() >= 1 else 0  # a real 0 on the scale is never called a typo
+            if ((values < low) | (values > high)).sum() <= few:
+                return low, high
     return None
 
 
@@ -266,33 +277,49 @@ def fix_impossible_values(df: pd.DataFrame):
     return df, changes
 
 
-def remove_near_duplicates(df: pd.DataFrame, max_rows: int = 20000):
+def remove_near_duplicates(df: pd.DataFrame):
     """
-    Remove rows that are copies of another row except for blank cells
-    (Grace Lee twice, once with her age missing). The most complete row is kept.
+    Merge the same record entered twice, once with blank cells (Grace Lee twice, once with her age missing).
+
+    To be merged, a row with blanks must match exactly one fuller row on every filled cell, and those
+    cells must include an identifying column (one where almost every value is unique, like a name or
+    an ID). Without one, two matching rows can be real separate records (two coffees bought by Ann),
+    so they are kept. Rows that are completely empty are removed and reported separately.
 
     Returns
     -------
     (pd.DataFrame, list of str)
     """
-    if len(df) > max_rows or not df.isna().any().any():
-        return df, []
-    filled = df.notna().sum(axis=1)
-    order = filled.sort_values(ascending=False, kind="stable").index  # most complete first
-    kept, dropped = [], []
-    for i in order:
-        row = df.loc[i]
-        cols = row.index[row.notna()]
-        is_copy = False
-        for k in kept:
-            other = df.loc[k, cols]
-            if other.notna().all() and (other.astype(str) == row[cols].astype(str)).all():
-                is_copy = True
-                break
-        (dropped if is_copy and row.isna().any() else kept).append(i)
-    if not dropped:
-        return df, []
-    return df.drop(index=dropped), [f"rows: removed {len(dropped)} row(s) that copied another row except for blank cells"]
+    changes = []
+    if df.shape[1] > 1:
+        empty = df.isna().all(axis=1)
+        if empty.any():
+            df = df[~empty]
+            changes.append(f"rows: removed {int(empty.sum())} completely empty row(s)")
+    blank = df.isna()
+    if not blank.any().any():
+        return df, changes
+    # Text columns where almost every value is unique: names, emails, IDs (the repeat itself counts against it)
+    identifying = [c for c in df.columns if df[c].dtype.kind in "OSU"
+                   and df[c].notna().sum() >= 5 and df[c].dropna().nunique() >= 0.8 * df[c].notna().sum()]
+    if not identifying:
+        return df, changes
+    text = df.astype(str).where(~blank, None).to_numpy(dtype=object)
+    filled_count = (~blank).sum(axis=1).to_numpy()
+    complete_enough = filled_count >= 2
+    id_pos = [df.columns.get_loc(c) for c in identifying]
+    dropped = []
+    for r in [i for i in range(len(df)) if blank.iloc[i].any() and complete_enough[i]]:
+        cols = [j for j in range(df.shape[1]) if text[r, j] is not None]
+        if not any(j in cols for j in id_pos) or len(cols) < df.shape[1] / 2:
+            continue
+        same = (text[:, cols] == text[r, cols]).all(axis=1) & (filled_count > filled_count[r])
+        if same.sum() == 1:
+            dropped.append(df.index[r])
+    if dropped:
+        df = df.drop(index=dropped)
+        changes.append(f"rows: merged {len(dropped)} row(s) that repeated another row's record with some cells blank")
+    return df, changes
 
 
 def choose_imputation(df: pd.DataFrame, max_missing: float = 0.4, max_guess: float = 0.15):
@@ -326,7 +353,7 @@ def choose_imputation(df: pd.DataFrame, max_missing: float = 0.4, max_guess: flo
             plan[col] = {"method": "median", "value": middle,
                          "reason": "the middle date, so no row is left without one"}
         elif pd.api.types.is_numeric_dtype(df[col]) and (ID_NAME.search(str(col)) or CAMEL_ID.search(str(col))) and values.is_unique:
-            plan[col] = {"method": "unknown", "value": "Unknown",
+            plan[col] = {"method": "leave_blank", "value": None,
                          "reason": "it looks like an ID, so a made-up number would be wrong"}
         elif pd.api.types.is_numeric_dtype(df[col]) and not pd.api.types.is_bool_dtype(df[col]):
             q1, q3 = values.quantile(0.25), values.quantile(0.75)

@@ -55,7 +55,7 @@ def test_good_code_passes_first_time():
     cleaned = agent.get_data_cleaned()
     assert "bonus" not in cleaned.columns  # 50% empty, dropped
     charlie = cleaned[cleaned["name"] == "Charlie Davis"].iloc[0]
-    assert charlie["age"] == 36  # the average once the impossible 250 is treated as a typo
+    assert charlie["age"] == 35  # the average once the impossible 250 is treated as a typo
     assert int(cleaned.isna().sum().sum()) == 0  # no blank cells left
     assert 250 not in cleaned["age"].tolist()
 
@@ -185,7 +185,7 @@ def test_ids_and_unique_names_are_never_invented():
     df = pd.DataFrame({"emp_id": [1001.0, 1002.0, None, 1004.0], "name": ["Zoe", "Amy", None, "Bob"],
                        "score": [5.0, 6.0, 7.0, 8.0]})
     plan = choose_imputation(df)
-    assert plan["emp_id"]["method"] == "unknown"
+    assert plan["emp_id"]["method"] == "leave_blank"  # a number column cannot hold "Unknown"; CSVs keep IDs as text
     assert plan["name"]["method"] == "unknown"
 
 
@@ -234,7 +234,7 @@ def test_counts_are_not_mistaken_for_ids():
     df = pd.DataFrame({"Number of Employees": [10.0, 25.0, 30.0, None, 40.0], "paid": [1.0, 2.0, 3.0, None, 5.0],
                        "Order ID": [1.0, 2.0, 3.0, None, 5.0], "userId": [1.0, 2.0, 3.0, None, 5.0]})
     methods = {c: p["method"] for c, p in choose_imputation(df).items()}
-    assert methods == {"Number of Employees": "mean", "paid": "mean", "Order ID": "unknown", "userId": "unknown"}
+    assert methods == {"Number of Employees": "mean", "paid": "mean", "Order ID": "leave_blank", "userId": "leave_blank"}
 
 
 def test_codes_with_digits_keep_their_spelling():
@@ -260,9 +260,14 @@ def test_impossible_values_become_typos():
 
 def test_rows_that_differ_only_by_blanks_are_one_row():
     from data_cleaning_agent.utils import remove_near_duplicates
-    df = pd.DataFrame({"name": ["Grace Lee", "Grace Lee", "Bo"], "age": [30.0, None, 30.0], "city": ["Austin", "Austin", "Austin"]})
+    names = ["Grace Lee", "Bo Chen", "Ann Diaz", "Cy Ford", "Di Gray", "Grace Lee"]
+    df = pd.DataFrame({"name": names, "age": [30.0, 41.0, 29.0, 35.0, 50.0, None], "city": ["Austin"] * 6})
     out, changes = remove_near_duplicates(df)
-    assert out["name"].tolist() == ["Grace Lee", "Bo"] and out["age"].notna().all() and changes
+    assert out["name"].tolist() == names[:5] and out["age"].notna().all() and changes
+    # no identifying column: two coffees bought by Ann are two real purchases, both kept
+    buys = pd.DataFrame({"buyer": ["Ann", "Ann", "Bo", "Bo", "Ann", "Bo"], "item": ["Coffee"] * 6,
+                         "price": [3.5, None, 3.5, 4.0, 3.5, 3.5]})
+    assert len(remove_near_duplicates(buys)[0]) == 6
 
 
 def test_blanks_left_behind_fail():
@@ -281,6 +286,32 @@ def test_no_value_codes_and_exam_scores():
 
 def test_repeating_first_names_are_not_duplicate_people():
     from data_cleaning_agent.validation import find_possible_duplicate_people
-    assert not find_possible_duplicate_people(pd.DataFrame({"first_name": ["Amir", "Amir", "Li", "Li", "Tom"] * 3}))
-    unique_names = [f"Person {i}" for i in range(20)] + ["Person 3"]
-    assert find_possible_duplicate_people(pd.DataFrame({"name": unique_names}))[0]["value"] == "Person 3"
+    assert not find_possible_duplicate_people(pd.DataFrame({"first_name": ["Amir", "Amir", "Li", "Li", "Tom"] * 3}))[0]
+    names = [f"Person {i}" for i in range(14)] + ["Person 1", "Person 2", "Person 3"]  # 3 pairs, 82% unique
+    assert len(find_possible_duplicate_people(pd.DataFrame({"name": names}))[0]) == 3
+    emails = pd.DataFrame({"email": ["a@x.com", "A@x.com"] + [f"p{i}@x.com" for i in range(10)]})
+    assert find_possible_duplicate_people(emails)[0][0]["rows"] == 2
+
+
+def test_real_values_are_not_mistaken_for_typos():
+    from data_cleaning_agent.utils import fix_impossible_values
+    df = pd.DataFrame({
+        "latest_price": [20.0, 30, 40, 50, 60, 70, 80, 90, 150, 200],
+        "upgrade_cost": [20.0, 30, 40, 50, 60, 70, 80, 90, 150, 200],
+        "revenue_change_pct": [5.0, -12, 130, 8, -3, 4, 6, 7, 2, 1],
+        "rating": [5.0] * 6 + [8, 9, 10, 0],  # a 0 to 10 scale where most people said 5
+    })
+    fixed, changes = fix_impossible_values(df)
+    assert fixed.notna().all().all() and not changes
+
+
+def test_twenty_thousand_rows_are_fast():
+    import time
+    from data_cleaning_agent.utils import remove_near_duplicates
+    n = 20000
+    df = pd.DataFrame({"id": [f"u{i}" for i in range(n)], "city": ["Austin", "Boston"] * (n // 2),
+                       "score": [float(i % 7) for i in range(n)]})
+    df.loc[df.index % 20 == 0, "score"] = None
+    start = time.time()
+    remove_near_duplicates(df)
+    assert time.time() - start < 20

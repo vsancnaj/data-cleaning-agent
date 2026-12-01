@@ -173,25 +173,30 @@ PERSONAL = re.compile(r"name|email|phone|address|(^|[^a-z])id([^a-z]|$)", re.IGN
 
 def find_possible_duplicate_people(df: pd.DataFrame):
     """
-    The same name, email or ID on more than one row, with different details.
+    The same name, email, phone or ID on more than one row.
     Not removed: two people can share a name. Reported so the user can check.
+    Emails and phones are always checked. Names and IDs only when most values are unique
+    (first names in a class, or a sensor's many readings, repeat on purpose).
 
     Returns
     -------
-    list of dict: column, value, rows (how many)
+    (list of dict: column, value, rows), list of the columns checked
     """
-    found = []
+    found, checked = [], []
     for col in df.columns:
         if not PERSONAL.search(str(col)) or df[col].dtype.kind not in "OSU":
             continue
-        values = df[col].dropna()
-        values = values[values.astype(str).str.lower() != "unknown"]
-        if values.empty or values.nunique() < 0.9 * len(values):
-            continue  # values repeat on purpose here (first names, a sensor's readings): only check columns meant to be unique
+        values = df[col].dropna().astype(str).str.strip().str.lower()
+        values = values[values != "unknown"]
+        always = re.search(r"email|phone", str(col), re.IGNORECASE)
+        if values.empty or (not always and values.nunique() < 0.5 * len(values)):
+            continue
+        checked.append(col)
         counts = values.value_counts()
         for value, n in counts[counts > 1].items():
-            found.append({"column": col, "value": value, "rows": int(n)})
-    return found
+            shown = df[col].dropna()[values == value].iloc[0]
+            found.append({"column": col, "value": shown, "rows": int(n)})
+    return found, checked
 
 
 def find_outliers(df: pd.DataFrame, min_values: int = 5):
