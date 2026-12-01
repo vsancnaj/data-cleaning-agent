@@ -50,6 +50,92 @@ def get_dataframe_summary(df: pd.DataFrame) -> str:
     return summary.strip()
 
 
+def fix_data_types(df: pd.DataFrame, min_share: float = 0.9):
+    """
+    Turn text columns that really hold numbers or dates into real numbers or dates.
+
+    Plain Python, so it does the same thing on every run (the LLM does not).
+    A text column is converted only when at least `min_share` of its filled
+    cells convert. Names, categories and free text are left alone.
+
+    Returns
+    -------
+    (pd.DataFrame, list of str)
+        The fixed copy, and one plain-English line per column that changed.
+    """
+    df = df.copy()
+    changes = []
+    for col in df.columns:
+        if df[col].dtype.kind not in "OSU":  # only text columns
+            continue
+        filled = df[col].notna()
+        if not filled.any():
+            continue
+        text = df.loc[filled, col].astype(str).str.strip()
+
+        # Numbers stored as text, like "$50,000"
+        numbers = pd.to_numeric(text.str.replace(r"[$,\s]", "", regex=True), errors="coerce")
+        if numbers.notna().mean() >= min_share:
+            new_col = pd.Series(float("nan"), index=df.index, dtype="float64")
+            new_col[filled] = numbers
+            df[col] = new_col
+            lost = int(numbers.isna().sum())
+            changes.append(f"{col}: text -> number" + (f" ({lost} unreadable cells became blank)" if lost else ""))
+            continue
+
+        # Dates stored as text, like "2021-03-15" or "03/22/2019"
+        dates = pd.to_datetime(text, errors="coerce", format="mixed")
+        if dates.notna().mean() >= min_share:
+            new_col = pd.Series(pd.NaT, index=df.index, dtype="datetime64[ns]")
+            new_col[filled] = dates
+            df[col] = new_col
+            lost = int(dates.isna().sum())
+            changes.append(f"{col}: text -> date" + (f" ({lost} unreadable cells became blank)" if lost else ""))
+
+    return df, changes
+
+
+def _decimals_used(values: pd.Series, max_decimals: int = 6) -> int:
+    """How many decimals a column of numbers really uses (50000 -> 0, 4.5 -> 1)."""
+    for d in range(max_decimals + 1):
+        scaled = values * (10 ** d)
+        if (scaled - scaled.round()).abs().max() < 1e-6:
+            return d
+    return max_decimals
+
+
+def round_like_original(cleaned: pd.DataFrame, original: pd.DataFrame) -> pd.DataFrame:
+    """
+    Round each number column to the decimals its original values used.
+
+    Filling blanks with the mean creates values like age 33.06 or salary
+    58423.913. If every original age was a whole number, the cleaned ages
+    become whole numbers too.
+    """
+    cleaned = cleaned.copy()
+    for col in cleaned.columns:
+        if col not in original.columns:
+            continue
+        # Dates: if the original dates had no time of day, drop any time the filling created
+        if pd.api.types.is_datetime64_any_dtype(cleaned[col]) and pd.api.types.is_datetime64_any_dtype(original[col]):
+            ref = original[col].dropna()
+            if not ref.empty and (ref == ref.dt.normalize()).all():
+                cleaned[col] = cleaned[col].dt.normalize()
+            continue
+        if not pd.api.types.is_numeric_dtype(cleaned[col]) or pd.api.types.is_bool_dtype(cleaned[col]):
+            continue
+        reference = original[col].dropna()
+        if reference.empty or not pd.api.types.is_numeric_dtype(reference):
+            continue
+        decimals = _decimals_used(reference)
+        if decimals == 0:
+            rounded = cleaned[col].round()
+            cleaned[col] = rounded.astype("int64") if rounded.notna().all() else rounded.astype("Int64")
+        else:
+            cleaned[col] = cleaned[col].round(decimals)
+    return cleaned
+
+
 def execute_agent_code(state, data_key, code_snippet_key, result_key, error_key, agent_function_name):
     """
     Execute the generated agent code on the data.
@@ -80,25 +166,27 @@ def execute_agent_code(state, data_key, code_snippet_key, result_key, error_key,
     agent_code = state.get(code_snippet_key)
     df = pd.DataFrame.from_dict(data)
     
-    # Execute the LLM-generated code in isolated namespace
-    # Note: exec() can be risky - only use with trusted LLM-generated code
-    local_vars = {}
-    global_vars = {}
-    exec(agent_code, global_vars, local_vars)
-    
-    # Get the function from executed code
-    agent_function = local_vars.get(agent_function_name)
-    if not agent_function or not callable(agent_function):
-        raise ValueError(f"Function '{agent_function_name}' not found in generated code.")
-    
-    # Run the function and handle errors
+    # Execute the LLM-generated code in a separate namespace.
+    # Warning: this is NOT a sandbox. The code can do anything Python can (files, network).
     agent_error = None
     result = None
     try:
+        # Inside the try so a syntax error or a missing function goes to the retry loop
+        # instead of crashing the app.
+        local_vars = {}
+        global_vars = {}
+        exec(agent_code, global_vars, local_vars)
+
+        agent_function = local_vars.get(agent_function_name)
+        if not agent_function or not callable(agent_function):
+            raise ValueError(f"Function '{agent_function_name}' not found in generated code.")
+
         result = agent_function(df)
-        if isinstance(result, pd.DataFrame):
-            result = result.to_dict()
+        if not isinstance(result, pd.DataFrame):
+            raise ValueError(f"Function '{agent_function_name}' must return a DataFrame, got {type(result).__name__}.")
+        result = result.to_dict()
     except Exception as e:
+        result = None
         logger.error(f"Execution failed: {e}")
         agent_error = f"An error occurred during data cleaning: {str(e)}"
     

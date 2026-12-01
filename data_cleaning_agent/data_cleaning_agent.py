@@ -14,7 +14,10 @@ from .utils import (
     get_dataframe_summary,
     execute_agent_code,
     fix_agent_code,
+    fix_data_types,
+    round_like_original,
 )
+from .validation import check_cleaning, check_rules
 
 # Setup
 logger = logging.getLogger(__name__)
@@ -76,7 +79,7 @@ class LightweightDataCleaningAgent:
             checkpointer=checkpointer
         )
     
-    def invoke_agent(self, data_raw: pd.DataFrame, user_instructions: str=None, max_retries:int=3, retry_count:int=0, **kwargs):
+    def invoke_agent(self, data_raw: pd.DataFrame, user_instructions: str=None, validation_rules: list=None, max_retries:int=3, retry_count:int=0, **kwargs):
         """
         Generate and execute data cleaning code on the provided DataFrame.
         
@@ -87,7 +90,12 @@ class LightweightDataCleaningAgent:
         user_instructions : str, optional
             Custom cleaning instructions. If None, applies default cleaning steps:
             removing columns with >40% missing values, imputing missing values,
-            and removing duplicates.
+            and removing duplicates. Data types are always fixed before the LLM
+            step and numbers rounded after it, in plain Python (see utils.py).
+        validation_rules : list of dict, optional
+            Custom rules checked on the cleaned data, e.g.
+            {"column": "age", "type": "range", "min": 18, "max": 70}.
+            See validation.py for the rule types.
         max_retries : int, default=3
             Maximum number of retry attempts if generated code fails.
         retry_count : int, default=0
@@ -105,6 +113,7 @@ class LightweightDataCleaningAgent:
             "data_raw": data_raw.to_dict(),
             "max_retries": max_retries,
             "retry_count": retry_count,
+            "validation_rules": validation_rules or [],
         }, **kwargs)
         self.response = response  # Store full workflow response for getter methods
         return None
@@ -130,6 +139,23 @@ class LightweightDataCleaningAgent:
         if self.response:
             return self.response.get("data_cleaner_function")
 
+    def get_validation_report(self):
+        """
+        Retrieves the checks: built-in issues found on the final result, and custom rule results.
+        """
+        if self.response:
+            return {
+                "issues": self.response.get("validation_issues", []),
+                "rules": self.response.get("rule_results", []),
+            }
+
+    def get_data_type_changes(self):
+        """
+        Retrieves the plain-English list of columns whose data type was fixed.
+        """
+        if self.response:
+            return self.response.get("data_type_changes", [])
+
 
 # Agent Factory Function
 
@@ -144,8 +170,10 @@ def make_lightweight_data_cleaning_agent(
     """
     Factory function that creates a compiled LangGraph workflow for data cleaning.
     
-    Builds a state graph with three nodes: code generation, execution, and error fixing.
-    The workflow automatically retries with corrections if generated code fails.
+    Builds a state graph with six nodes:
+    fix data types (Python) -> generate code (LLM) -> execute -> round numbers (Python) -> validate (Python).
+    If the code crashes, or runs but fails a built-in check, the fix node (LLM) gets the
+    problem and the code runs again, up to max_retries times.
     
     Parameters
     ----------
@@ -178,6 +206,8 @@ def make_lightweight_data_cleaning_agent(
     class GraphState(TypedDict):
         user_instructions: str
         data_raw: dict
+        data_typed: dict
+        data_type_changes: list
         data_cleaned: dict
         data_cleaner_function: str
         data_cleaner_function_path: str
@@ -185,16 +215,61 @@ def make_lightweight_data_cleaning_agent(
         data_cleaner_error: str
         max_retries: int
         retry_count: int
+        validation_rules: list
+        validation_issues: list
+        rule_results: list
 
-    
+
+    def fix_data_types_step(state: GraphState):
+        """
+        Python step, runs first: turn text that holds numbers or dates into real numbers or dates.
+        """
+        logger.info("Fixing data types")
+        df = pd.DataFrame.from_dict(state.get("data_raw"))
+        df_typed, changes = fix_data_types(df)
+        return {"data_typed": df_typed.to_dict(), "data_type_changes": changes}
+
+    def round_numbers_step(state: GraphState):
+        """
+        Python step, runs last: round numbers to the decimals the original data used.
+        """
+        logger.info("Rounding numbers")
+        cleaned = state.get("data_cleaned")
+        if cleaned is None:  # the LLM code failed every retry; nothing to round
+            return {}
+        df_rounded = round_like_original(
+            pd.DataFrame.from_dict(cleaned),
+            pd.DataFrame.from_dict(state.get("data_typed")),
+        )
+        return {"data_cleaned": df_rounded.to_dict()}
+
+    def validate_step(state: GraphState):
+        """
+        Python step, runs after rounding: check the result.
+        A failed built-in check becomes an error, so the retry loop sends it back to the LLM.
+        """
+        logger.info("Validating cleaned data")
+        cleaned = state.get("data_cleaned")
+        if cleaned is None:  # the code itself failed; the error is already set
+            return {}
+        before = pd.DataFrame.from_dict(state.get("data_typed"))
+        after = pd.DataFrame.from_dict(cleaned)
+        issues = check_cleaning(before, after, strict_columns=not state.get("user_instructions"))
+        rule_results = check_rules(after, state.get("validation_rules"))
+        fails = [i["message"] for i in issues if i["severity"] == "fail"]
+        error = None
+        if fails:
+            error = "The code ran, but the result failed these checks:\n- " + "\n- ".join(fails)
+            logger.warning(error)
+        return {"validation_issues": issues, "rule_results": rule_results, "data_cleaner_error": error}
+
     def create_data_cleaner_code(state: GraphState):
         """
         Generate the data cleaning code based on user instructions.
         """
         logger.info("Creating data cleaner code")
-        
-        data_raw = state.get("data_raw")
-        df = pd.DataFrame.from_dict(data_raw)
+
+        df = pd.DataFrame.from_dict(state.get("data_typed"))
 
         dataset_summary = get_dataframe_summary(df)
         
@@ -207,6 +282,9 @@ def make_lightweight_data_cleaning_agent(
             1. Remove columns with more than 40% missing values
             2. Impute missing values (mean for numeric, mode for categorical)
             3. Remove duplicate rows
+
+            Data types are already fixed before you see the data, and numbers are rounded after your code runs.
+            Do not convert or round columns yourself.
 
             User Instructions:
             {user_instructions}
@@ -255,7 +333,7 @@ def make_lightweight_data_cleaning_agent(
         """
         return execute_agent_code(
             state=state,
-            data_key="data_raw",
+            data_key="data_typed",
             result_key="data_cleaned",
             error_key="data_cleaner_error",
             code_snippet_key="data_cleaner_function",
@@ -278,27 +356,39 @@ def make_lightweight_data_cleaning_agent(
         {error}
         """
 
-        return fix_agent_code(
+        fixed = fix_agent_code(
             state=state,
             code_snippet_key="data_cleaner_function",
             error_key="data_cleaner_error",
-            llm=model,  
+            llm=model,
             prompt_template=data_cleaner_prompt,
             function_name=state.get("data_cleaner_function_name"),
         )
+
+        # Overwrite the log so it always shows the code that actually runs
+        if log:
+            with open(os.path.join(log_path, file_name), 'w') as f:
+                f.write(fixed["data_cleaner_function"])
+            logger.info("Fixed code saved to log")
+
+        return fixed
 
     # Build the workflow graph
     workflow = StateGraph(GraphState)
     
     # Add nodes
+    workflow.add_node("fix_data_types", fix_data_types_step)
     workflow.add_node("create_data_cleaner_code", create_data_cleaner_code)
     workflow.add_node("execute_data_cleaner_code", execute_data_cleaner_code)
     workflow.add_node("fix_data_cleaner_code", fix_data_cleaner_code)
-    
+    workflow.add_node("round_numbers", round_numbers_step)
+    workflow.add_node("validate", validate_step)
+
     # Set entry point
-    workflow.set_entry_point("create_data_cleaner_code")
-    
+    workflow.set_entry_point("fix_data_types")
+
     # Add edges
+    workflow.add_edge("fix_data_types", "create_data_cleaner_code")
     workflow.add_edge("create_data_cleaner_code", "execute_data_cleaner_code")
     workflow.add_edge("fix_data_cleaner_code", "execute_data_cleaner_code")
     
@@ -314,6 +404,17 @@ def make_lightweight_data_cleaning_agent(
     
     workflow.add_conditional_edges(
         "execute_data_cleaner_code",
+        should_retry,
+        {
+            "fix_code": "fix_data_cleaner_code",
+            "end": "round_numbers",
+        },
+    )
+    workflow.add_edge("round_numbers", "validate")
+
+    # After validation: a failed check goes back to the LLM to fix (if retries remain)
+    workflow.add_conditional_edges(
+        "validate",
         should_retry,
         {
             "fix_code": "fix_data_cleaner_code",
