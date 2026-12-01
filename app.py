@@ -2,6 +2,7 @@
 
 import csv
 import os
+import re
 
 import pandas as pd
 import streamlit as st
@@ -92,23 +93,12 @@ with st.sidebar:
     model_name = st.selectbox("Model", ["gpt-4o-mini", "gpt-4o"], help="gpt-4o-mini is cheaper and works well here.")
     max_retries = st.slider("Max fix attempts", 0, 5, 3,
                             help="If the AI's code crashes or fails a check, it gets this many tries to fix it.")
-    st.divider()
-    st.subheader("How it works")
-    st.markdown(
-        "1. **Fix types and tidy text** (Python): `$50,000` becomes a number, text dates become dates, "
-        "zip codes and phone numbers stay text, `er` and `ER` become one spelling.\n"
-        "2. **Plan how to fill blanks** (Python): median when there are outliers, average otherwise, "
-        "most common value for categories. IDs, names and dates are never invented.\n"
-        "3. **Write the cleaning code** (AI): remove duplicates, drop columns over 40% empty, "
-        "fill blanks with values computed from the data.\n"
-        "4. **Check the AI's work** (Python): if a check fails, the problem goes back to the AI to fix."
-    )
 
 
 # ---------- main ----------
 
 st.title("🧹 Data Cleaning Agent")
-st.caption("Upload a messy CSV and get a clean one back. How it works is in the sidebar.")
+st.caption("Upload a messy CSV and get a clean one back, with an explanation of every change.")
 
 uploaded = st.file_uploader("Upload a CSV", type=["csv"], on_change=lambda: st.session_state.pop("result", None))
 if uploaded is None:
@@ -188,7 +178,8 @@ st.download_button("⬇️ Download clean CSV", df_clean.to_csv(index=False),
 
 st.subheader("🔍 What the agent did")
 dropped = [c for c in df_raw.columns if c not in df_clean.columns]
-steps = [f"Removed **{len(df_raw) - len(df_clean)}** rows (duplicates)."]
+steps = [f"Removed **{len(df_raw) - len(df_clean)}** rows that were exact copies of another row. "
+         "(If the same person appears twice with different details, both rows are kept for you to check.)"]
 steps.append(f"Dropped columns more than 40% empty: **{', '.join(dropped)}**." if dropped
              else "No column was more than 40% empty, so none were dropped.")
 def describe_change(line: str) -> str:
@@ -226,36 +217,74 @@ st.markdown("\n".join(f"- {s}" for s in steps))
 
 st.subheader("📈 Before vs after")
 real = standardize_text(fix_data_types(df_raw)[0])[0]  # the raw data tidied like the agent does, so it can be compared
+COLORS = ["#9ca3af", "#7c3aed"]  # grey = your file, purple = clean data
+st.caption("Grey = your file. Purple = clean data.")
 c1, c2 = st.columns(2)
 with c1:
-    st.caption("Blank % per column")
-    st.bar_chart(pd.DataFrame({"before": missing_by_column(df_raw), "after": missing_by_column(df_clean)}),
-                 horizontal=True, stack=False, height=300)
+    st.markdown("**Empty cells per column (%)**")
+    st.bar_chart(pd.DataFrame({"1. your file": missing_by_column(df_raw), "2. clean data": missing_by_column(df_clean)}),
+                 horizontal=True, stack=False, height=300, color=COLORS)
 with c2:
-    st.caption("Rows, blank cells and duplicates")
-    st.bar_chart(pd.DataFrame({"before": before, "after": quality_metrics(df_clean)}).drop("Columns"),
-                 stack=False, height=300)
+    st.markdown("**Rows, empty cells and duplicate rows**")
+    st.bar_chart(pd.DataFrame({"1. your file": before, "2. clean data": quality_metrics(df_clean)}).drop("Columns"),
+                 stack=False, height=300, color=COLORS)
 
-kept = [c for c in df_clean.columns if c in real.columns]
-pick = st.selectbox("Compare one column", kept, key="compare_col")
-before_col, after_col = real[pick], df_clean[pick]
-st.caption(f"Blank cells in {pick}: {int(before_col.isna().sum())} before, {int(after_col.isna().sum())} after")
-if pd.api.types.is_numeric_dtype(before_col) and not pd.api.types.is_bool_dtype(before_col):
-    # Same bins for both, so the bars line up: you can see where the filled values landed
-    edges = pd.cut(pd.concat([before_col, after_col]).dropna(), bins=10, retbins=True)[1]
-    hist = pd.DataFrame({name: pd.cut(col, edges, include_lowest=True).value_counts(sort=False)
-                         for name, col in (("before", before_col), ("after", after_col))})
-    hist.index = [f"{fmt(i.left)} to {fmt(i.right)}" for i in hist.index]
-    st.bar_chart(hist, stack=False, height=300)
+
+PERSONAL = re.compile(r"name|email|phone|address|(^|[^a-z])id([^a-z]|$)", re.IGNORECASE)
+
+
+def kind(col: pd.Series) -> str:
+    if PERSONAL.search(str(col.name)):
+        return "skip"  # one per person, nothing to compare
+    if pd.api.types.is_bool_dtype(col):
+        return "category"
+    if pd.api.types.is_numeric_dtype(col) or pd.api.types.is_datetime64_any_dtype(col):
+        return "number"
+    values = col.dropna()
+    if values.nunique() <= 20 and values.nunique() < 0.9 * len(values):
+        return "category"
+    return "skip"  # names, emails, IDs: every row is different, nothing to compare
+
+
+st.subheader("🔗 Compare two columns")
+kinds = {c: kind(df_clean[c]) for c in df_clean.columns}
+usable = [c for c, k in kinds.items() if k != "skip"]
+if len(usable) < 2:
+    st.caption("This file needs at least two number or category columns to compare.")
 else:
-    def counts(col):
-        return col.astype(object).where(col.notna(), "(blank)").astype(str).value_counts()
-    both = pd.DataFrame({"before": counts(before_col), "after": counts(after_col)}).fillna(0)
-    st.bar_chart(both.sort_values("before", ascending=False).head(15), horizontal=True, stack=False, height=300)
+    numbers = [c for c in usable if kinds[c] == "number"]
+    default_x = numbers[0] if numbers else usable[0]
+    default_y = next(c for c in (numbers[1:] + usable) if c != default_x)
+    s1, s2 = st.columns(2)
+    x = s1.selectbox("Compare", usable, index=usable.index(default_x), key="compare_x")
+    y_options = [c for c in usable if c != x]
+    y = s2.selectbox("with", y_options, index=y_options.index(default_y) if default_y in y_options else 0,
+                     key="compare_y")
+    kx, ky = kinds[x], kinds[y]
+    if kx == "number" and ky == "number":
+        # Mark rows where the agent filled one of the two cells, so you can see where filled values landed
+        was_blank = df_raw.loc[df_clean.index, [x, y]].isna().any(axis=1) if set([x, y]) <= set(df_raw.columns) \
+            else pd.Series(False, index=df_clean.index)
+        points = df_clean[[x, y]].assign(value=was_blank.map({False: "from your file", True: "filled by the agent"}))
+        st.scatter_chart(points, x=x, y=y, color="value", height=380)
+        st.caption(f"Each dot is one row. The color shows whether {x} and {y} came from your file "
+                   "or a blank was filled by the agent.")
+    elif "category" in (kx, ky) and "number" in (kx, ky):
+        cat, num = (x, y) if kx == "category" else (y, x)
+        if pd.api.types.is_datetime64_any_dtype(df_clean[num]):
+            st.caption(f"Pick a number column to compare with {cat}.")
+        else:
+            avg = df_clean.groupby(cat)[num].mean().sort_values(ascending=False).rename(f"average {num}")
+            st.bar_chart(avg, horizontal=True, height=320, color=COLORS[1])
+            st.caption(f"Average {num} for each {cat}.")
+    else:
+        table = pd.crosstab(df_clean[y], df_clean[x])
+        st.bar_chart(table, horizontal=True, height=320)
+        st.caption(f"How many rows have each {y}, split by {x}.")
 
 st.caption("⚠️ Values that look unusual (not changed, only you know if they are mistakes)")
 # Judge only the real values, before blanks were filled (filled values narrow the usual range)
-outliers = find_outliers(real[kept])
+outliers = find_outliers(real[[c for c in df_clean.columns if c in real.columns]])
 if outliers:
     for o in outliers:
         st.markdown(f"- **{o['column']}**: {o['count']} value(s) outside the usual range "

@@ -79,7 +79,7 @@ My first version had many knobs: custom instructions, a rules builder, save/load
 3. **Click Clean my data.**
 4. **Get the clean data:** the same metrics with before/after changes, the table, and a download button.
 5. **What the agent did, in plain words:** rows removed, columns dropped, types changed, and how each column's blanks were filled and why.
-6. **Charts and flags:** blank % before vs after, and the unusual values.
+6. **Charts and flags:** empty cells and duplicates before vs after (grey = your file, purple = clean data), a "compare two columns" chart (age vs salary as dots, salary by department as averages, with filled values marked), and the unusual values.
 7. **Checks and code** in folded sections, for anyone who wants to look under the hood.
 
 The sidebar keeps only the model and the max fix attempts.
