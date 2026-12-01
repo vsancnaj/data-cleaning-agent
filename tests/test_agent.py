@@ -224,3 +224,21 @@ def test_llm_code_with_a_helper_function_runs():
         "    df = df.drop_duplicates()", "    df = helper(df)")
     agent = run([helper])
     assert agent.response["data_cleaner_error"] is None
+
+
+# ---------- found by the second audit ----------
+
+def test_counts_are_not_mistaken_for_ids():
+    df = pd.DataFrame({"Number of Employees": [10.0, 25.0, 30.0, None, 40.0], "paid": [1.0, 2.0, 3.0, None, 5.0],
+                       "Order ID": [1.0, 2.0, 3.0, None, 5.0], "userId": [1.0, 2.0, 3.0, None, 5.0]})
+    methods = {c: p["method"] for c, p in choose_imputation(df).items()}
+    assert methods == {"Number of Employees": "mean", "paid": "mean", "Order ID": "leave_blank", "userId": "leave_blank"}
+
+
+def test_codes_with_digits_keep_their_spelling():
+    from data_cleaning_agent.utils import standardize_text
+    assert standardize_text(pd.DataFrame({"sku": ["aB12", "AB12", "AB12"]}))[0]["sku"].tolist() == ["aB12", "AB12", "AB12"]
+
+
+def test_space_only_cell_does_not_block_a_number_column():
+    assert fix_data_types(pd.DataFrame({"n": ["1", "2", "  ", "4", "5"]}))[0]["n"].dtype == "float64"

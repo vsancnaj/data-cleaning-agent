@@ -118,7 +118,7 @@ validate (Python)  ──check fails──→───────────�
 | `data_cleaning_agent/utils.py` | Type fixing, fill plan, rounding, running and fixing LLM code |
 | `data_cleaning_agent/validation.py` | Built-in checks, unusual-value flags, custom rules (API) |
 | `app.py` | Streamlit interface |
-| `tests/test_agent.py` | 24 tests, using a fake LLM (free, no API key) |
+| `tests/test_agent.py` | 27 tests, using a fake LLM (free, no API key) |
 | `data/sample_data.csv` | Employee sample from the starter |
 | `data/messy_test_data.csv` | My test file: $ amounts, mixed dates, a 50% empty column, an impossible age |
 
@@ -127,7 +127,7 @@ validate (Python)  ──check fails──→───────────�
 - **Live runs:** each feature was run 3 times on 2 files with gpt-4o-mini, because the LLM writes different code each time.
 - **Held-out data:** separate reviewers made 7 messy files I never saw (retail orders, weather stations, a survey, hospital visits, products, grades, sensors), wrote the right answers first, then tested the agent. This found the leading-zero, day/month, invented-category and spelling bugs, which are now fixed.
 - **Independent code review** of every change.
-- **Automated tests:** `poetry run pytest` (24 tests, free).
+- **Automated tests:** `poetry run pytest` (27 tests, free).
 
 ## Setup
 
@@ -221,6 +221,8 @@ agent.get_data_cleaner_function() # the code that ran
 ## Known limits and next steps
 
 - **Typos are not fixed.** Capital letters and spaces are unified, but `"Portlnad"` stays. This would be the next feature.
+- **Codes keep their exact spelling.** `aB12` and `AB12` stay separate, since they can be different products. Words like `mg` / `MG` are unified.
+- **Rare separator mix-ups.** A one-line file with both commas and tabs in its header can be misread.
 - **"NA" counts as blank** (pandas' default), so a country column with Namibia would lose it.
 - **Outliers are flagged, not removed.** Removing them is a judgment call that depends on the data.
 - **Model-prep steps are out of scope:** one-hot encoding and over/undersampling depend on the model you train, so they belong in a later step, not in cleaning.

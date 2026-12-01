@@ -56,7 +56,8 @@ NUMBER_PATTERN = re.compile(
 LEADING_ZERO = re.compile(r"^0\d")  # zip codes and IDs like 02134 or 0001
 LONG_DIGITS = re.compile(r"^\+?\d{9,}$")  # phone numbers, card or account numbers: codes, not amounts
 TIME_ONLY = re.compile(r"^\d{1,2}:\d{2}(:\d{2})?\s*([AaPp][Mm])?$")  # 10:30, 10:30 PM: no date in them
-ID_NAME = re.compile(r"(^|[^a-z])(id|code|number|no|phone|zip|sku)([^a-z]|$)", re.IGNORECASE)
+ID_NAME = re.compile(r"(^|[^a-z])(id|sku|zip)([^a-z]|$)", re.IGNORECASE)  # id, emp_id, "Order ID", sku
+CAMEL_ID = re.compile(r"[a-z](Id|ID)$")  # userId, orderID (case matters: "paid" is not an ID)
 # Text that means "no value". pandas already treats "", "NA", "N/A", "null", "None", "NaN" as blank on load.
 BLANK_MARKERS = ["-", "--", "?", "n.a.", "N.A."]
 DAY_MONTH = re.compile(r"^(\d{1,2})[/.-](\d{1,2})[/.-]\d{2,4}")
@@ -113,7 +114,7 @@ def fix_data_types(df: pd.DataFrame, min_share: float = 0.9):
     for col in df.columns:
         if df[col].dtype.kind not in "OSU":  # only text columns
             continue
-        filled = df[col].notna()
+        filled = df[col].notna() & (df[col].astype(str).str.strip() != "")
         if not filled.any():
             continue
         text = df.loc[filled, col].astype(str).str.strip()
@@ -127,7 +128,7 @@ def fix_data_types(df: pd.DataFrame, min_share: float = 0.9):
             if text.str.match(LONG_DIGITS).all():
                 changes.append(f"{col}: kept as text (long digit codes, like phone or account numbers)")
                 continue
-            new_col = pd.Series(float("nan"), index=df.index, dtype="float64")
+            new_col = pd.Series(float("nan"), index=df.index, dtype="float64")  # space-only cells become blank
             new_col[filled] = numbers
             df[col] = new_col
             kind = "percent number (0-100)" if text.str.endswith("%").any() else "number"
@@ -188,6 +189,8 @@ def standardize_text(df: pd.DataFrame):
             if k not in best or n > best[k][1]:
                 best[k] = (t, n)
         unified = key.map(lambda k: best[k][0] if k in best else None)
+        has_digit = text.fillna("").str.contains(r"\d")
+        unified = unified.where(~has_digit, text)  # codes like aB12 keep their exact spelling
         original = df.loc[filled, col].astype(str)
         merged = sorted({f"{x} -> {y}" for x, y in zip(text, unified) if x is not None and x != y})
         df[col] = df[col].astype(object)
@@ -228,7 +231,7 @@ def choose_imputation(df: pd.DataFrame, max_missing: float = 0.4, max_guess: flo
 
         if pd.api.types.is_datetime64_any_dtype(df[col]):
             plan[col] = {"method": "leave_blank", "value": None, "reason": "dates are never invented"}
-        elif pd.api.types.is_numeric_dtype(df[col]) and ID_NAME.search(str(col)) and values.is_unique:
+        elif pd.api.types.is_numeric_dtype(df[col]) and (ID_NAME.search(str(col)) or CAMEL_ID.search(str(col))) and values.is_unique:
             plan[col] = {"method": "leave_blank", "value": None,
                          "reason": "it looks like an ID (unique values, named like an ID), so filling would invent one"}
         elif pd.api.types.is_numeric_dtype(df[col]) and not pd.api.types.is_bool_dtype(df[col]):

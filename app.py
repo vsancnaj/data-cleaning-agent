@@ -1,5 +1,6 @@
 """Streamlit interface for the Data Cleaning Agent: upload a CSV, get clean data and see what changed."""
 
+import csv
 import os
 
 import pandas as pd
@@ -43,9 +44,12 @@ def read_text_csv(source, **kwargs):
     source.seek(0)
     if isinstance(head, bytes):
         head = head.decode(kwargs.get("encoding", "utf-8"), errors="ignore")  # only to find the separator
-    first_line = head.splitlines()[0] if head.strip() else ""
-    sep = max(",;\t|", key=first_line.count) if first_line else ","
-    sep = sep if first_line.count(sep) else ","
+    try:  # the csv sniffer understands quotes, so "Doe, J";42 is read as 2 columns
+        sep = csv.Sniffer().sniff("\n".join(head.splitlines()[:20]), delimiters=",;\t|").delimiter
+    except csv.Error:  # one column, or too little text to tell
+        first_line = head.splitlines()[0] if head.strip() else ""
+        sep = max(",;\t|", key=first_line.count) if first_line else ","
+        sep = sep if first_line.count(sep) else ","
     return pd.read_csv(source, dtype=str, sep=sep, na_values=BLANK_MARKERS, **kwargs)
 
 
@@ -215,7 +219,8 @@ for col, p in result["plan"].items():
             continue
         value = landed.iloc[0]
         value = value.item() if hasattr(value, "item") else value
-        steps.append(f"Filled blanks in **{col}** with {METHOD_WORDS[p['method']]}, **{fmt(value)}**: {p['reason']}.")
+        part = "" if len(landed) == len(rows) else f" ({len(landed)} of {len(rows)}, the rest are still blank)"
+        steps.append(f"Filled blanks in **{col}** with {METHOD_WORDS[p['method']]}, **{fmt(value)}**{part}: {p['reason']}.")
 st.markdown("\n".join(f"- {s}" for s in steps))
 
 st.subheader("📈 Before vs after")

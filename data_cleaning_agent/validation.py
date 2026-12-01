@@ -103,7 +103,8 @@ def check_cleaning(before: pd.DataFrame, after: pd.DataFrame, max_missing: float
             changed = ~_same(before.loc[rows, col], after.loc[rows, col])
             if changed.any():
                 issues.append(_issue(severity, "values_changed", col,
-                    f"Column '{col}': {int(changed.sum())} existing values were changed or erased."))
+                    f"Column '{col}': {int(changed.sum())} existing values were changed or erased. "
+                    "Only blanks may change. Keep the original row labels: do not reset or renumber the index."))
 
         # Blanks left behind (some are planned: dates and unique text are never invented)
         left = int(after[col].isna().sum())
