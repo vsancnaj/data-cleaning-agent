@@ -10,6 +10,7 @@ from langgraph.types import Checkpointer
 from langgraph.graph import StateGraph, END
 
 from .utils import (
+    standardize_text,
     PythonOutputParser,
     get_dataframe_summary,
     execute_agent_code,
@@ -237,6 +238,8 @@ def make_lightweight_data_cleaning_agent(
         logger.info("Fixing data types")
         df = pd.DataFrame.from_dict(state.get("data_raw"))
         df_typed, changes = fix_data_types(df)
+        df_typed, text_changes = standardize_text(df_typed)  # "er", "ER " -> one spelling
+        changes += text_changes
         return {
             "data_typed": df_typed.to_dict(),
             "data_type_changes": changes,
@@ -298,8 +301,9 @@ def make_lightweight_data_cleaning_agent(
 
             Basic Cleaning Steps to implement:
             1. Remove columns with more than 40% missing values.
-               Compute this from the data: a column's missing share is its blank cells divided by the number of rows.
-               Careful: dropna(thresh=n) keeps columns with at least n FILLED cells, not at most n blank cells.
+               Compute it from the data: a column's missing share is its blank cells divided by the number of rows.
+               Write it exactly like this: data_cleaned = data_raw.loc[:, data_raw.isna().mean() <= 0.4]
+               Do not use dropna(thresh=...): thresh counts FILLED cells, so it keeps columns that are up to 60% empty.
             2. Fill missing values using this plan (the method for each column was chosen for you):
             {imputation_plan}
                Compute every fill value from the data with pandas, before removing duplicates.

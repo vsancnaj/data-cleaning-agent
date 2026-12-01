@@ -54,6 +54,11 @@ NUMBER_PATTERN = re.compile(
     r"^[-+]?\$?(\d{1,3}(,\d{3})+|\d+)(\.\d+)?%?$"  # 50000, $50,000, 1,250.75, 45%, -3.2
 )
 LEADING_ZERO = re.compile(r"^0\d")  # zip codes and IDs like 02134 or 0001
+LONG_DIGITS = re.compile(r"^\+?\d{9,}$")  # phone numbers, card or account numbers: codes, not amounts
+TIME_ONLY = re.compile(r"^\d{1,2}:\d{2}(:\d{2})?\s*([AaPp][Mm])?$")  # 10:30, 10:30 PM: no date in them
+ID_NAME = re.compile(r"(^|[^a-z])(id|code|number|no|phone|zip|sku)([^a-z]|$)", re.IGNORECASE)
+# Text that means "no value". pandas already treats "", "NA", "N/A", "null", "None", "NaN" as blank on load.
+BLANK_MARKERS = ["-", "--", "?", "n.a.", "N.A."]
 DAY_MONTH = re.compile(r"^(\d{1,2})[/.-](\d{1,2})[/.-]\d{2,4}")
 
 
@@ -119,15 +124,20 @@ def fix_data_types(df: pd.DataFrame, min_share: float = 0.9):
             if text.str.match(LEADING_ZERO).any():
                 changes.append(f"{col}: kept as text (leading zeros, like a zip code or ID)")
                 continue
+            if text.str.match(LONG_DIGITS).all():
+                changes.append(f"{col}: kept as text (long digit codes, like phone or account numbers)")
+                continue
             new_col = pd.Series(float("nan"), index=df.index, dtype="float64")
             new_col[filled] = numbers
             df[col] = new_col
             kind = "percent number (0-100)" if text.str.endswith("%").any() else "number"
             lost = int(numbers.isna().sum())
-            changes.append(f"{col}: text -> {kind}" + (f" ({lost} unreadable cells became blank)" if lost else ""))
+            changes.append(f"{col}: text -> {kind}" + (f" ({lost} unreadable cells, like {text[numbers.isna()].iloc[0]!r}, became blank)" if lost else ""))
             continue
 
-        # Dates stored as text
+        # Dates stored as text (a time alone, like 10:30, is not a date)
+        if text.str.match(TIME_ONLY).all():
+            continue
         dates = pd.to_datetime(text, errors="coerce", format="mixed")
         if dates.notna().mean() >= min_share:
             day_first = _date_order(text)
@@ -143,12 +153,54 @@ def fix_data_types(df: pd.DataFrame, min_share: float = 0.9):
             df[col] = new_col
             order = " (day first)" if day_first else ""
             lost = int(dates.isna().sum())
-            changes.append(f"{col}: text -> date{order}" + (f" ({lost} unreadable cells became blank)" if lost else ""))
+            changes.append(f"{col}: text -> date{order}" + (f" ({lost} unreadable cells, like {text[dates.isna()].iloc[0]!r}, became blank)" if lost else ""))
 
     return df, changes
 
 
-def choose_imputation(df: pd.DataFrame, max_missing: float = 0.4):
+def standardize_text(df: pd.DataFrame):
+    """
+    Tidy text columns that are still text after type fixing.
+    - Trim spaces and collapse double spaces. Cells that are only spaces become blank.
+    - Spellings that differ only by capital letters or spaces ("er", "ER ", "Er") become
+      the most common spelling in that column. Different words are never merged.
+
+    Returns
+    -------
+    (pd.DataFrame, list of str)
+        The tidy copy, and one plain-English line per column that changed.
+    """
+    df = df.copy()
+    changes = []
+    for col in df.columns:
+        if df[col].dtype.kind not in "OSU":
+            continue
+        filled = df[col].notna()
+        text = df.loc[filled, col].astype(str).str.split().str.join(" ")
+        blank = (text == "") | text.isin(BLANK_MARKERS)
+        blanked = int(blank.sum())
+        text = text.where(~blank, None)
+        key = text.str.lower()
+        # most common spelling per lower-case key (ties: the one seen first)
+        counts = pd.DataFrame({"key": key, "text": text}).dropna().value_counts(sort=False)
+        best = {}
+        for (k, t), n in counts.items():
+            if k not in best or n > best[k][1]:
+                best[k] = (t, n)
+        unified = key.map(lambda k: best[k][0] if k in best else None)
+        original = df.loc[filled, col].astype(str)
+        merged = sorted({f"{x} -> {y}" for x, y in zip(text, unified) if x is not None and x != y})
+        df[col] = df[col].astype(object)
+        df.loc[filled, col] = unified.where(unified.notna(), None)
+        if merged:
+            shown = ", ".join(merged[:4]) + (f" and {len(merged) - 4} more" if len(merged) > 4 else "")
+            changes.append(f"{col}: unified spelling ({shown})")
+        elif (original != text.fillna("")).any():
+            changes.append(f"{col}: tidied spaces" + (f" ({blanked} cells like '-' or '  ' became blank)" if blanked else ""))
+    return df, changes
+
+
+def choose_imputation(df: pd.DataFrame, max_missing: float = 0.4, max_guess: float = 0.15):
     """
     Pick how to fill the blanks in each column, and the exact value to use.
 
@@ -156,7 +208,9 @@ def choose_imputation(df: pd.DataFrame, max_missing: float = 0.4):
     - Numbers: median if the column has outliers or is lopsided (skewed), otherwise mean.
       Outliers use the IQR rule: below Q1 - 1.5*IQR or above Q3 + 1.5*IQR.
     - Text: mode (most common value). If 90%+ of values are unique (names, emails, IDs),
-      copying another row's value would invent data, so blanks stay blank.
+      copying another row's value would invent data, so blanks stay blank. If more than
+      `max_guess` of the column is blank, one common value would be a guess for too many
+      rows (an insurance status, a letter grade), so blanks stay blank.
     - Dates: left blank. We never invent a date.
     Columns over `max_missing` are skipped, because they will be dropped.
 
@@ -174,6 +228,9 @@ def choose_imputation(df: pd.DataFrame, max_missing: float = 0.4):
 
         if pd.api.types.is_datetime64_any_dtype(df[col]):
             plan[col] = {"method": "leave_blank", "value": None, "reason": "dates are never invented"}
+        elif pd.api.types.is_numeric_dtype(df[col]) and ID_NAME.search(str(col)) and values.is_unique:
+            plan[col] = {"method": "leave_blank", "value": None,
+                         "reason": "it looks like an ID (unique values, named like an ID), so filling would invent one"}
         elif pd.api.types.is_numeric_dtype(df[col]) and not pd.api.types.is_bool_dtype(df[col]):
             q1, q3 = values.quantile(0.25), values.quantile(0.75)
             iqr = q3 - q1
@@ -187,9 +244,12 @@ def choose_imputation(df: pd.DataFrame, max_missing: float = 0.4):
                 plan[col] = {"method": "mean", "value": float(values.mean()),
                              "reason": "no outliers, so the average is fine"}
         else:
-            if len(values) >= 10 and values.nunique() >= 0.9 * len(values):
+            if values.nunique() >= 0.9 * len(values) and (len(values) >= 10 or values.is_unique):
                 plan[col] = {"method": "leave_blank", "value": None,
                              "reason": "almost every value is unique (like names or emails), so filling would invent data"}
+            elif df[col].isna().mean() > max_guess:
+                plan[col] = {"method": "leave_blank", "value": None,
+                             "reason": f"{df[col].isna().mean():.0%} blank is too many to fill with one common value"}
             else:
                 value = values.mode().iloc[0]
                 plan[col] = {"method": "mode", "value": value.item() if hasattr(value, "item") else value,
@@ -294,11 +354,10 @@ def execute_agent_code(state, data_key, code_snippet_key, result_key, error_key,
     try:
         # Inside the try so a syntax error or a missing function goes to the retry loop
         # instead of crashing the app.
-        local_vars = {}
-        global_vars = {}
-        exec(agent_code, global_vars, local_vars)
+        namespace = {}
+        exec(agent_code, namespace)  # one namespace, so helper functions and top-level imports work
 
-        agent_function = local_vars.get(agent_function_name)
+        agent_function = namespace.get(agent_function_name)
         if not agent_function or not callable(agent_function):
             raise ValueError(f"Function '{agent_function_name}' not found in generated code.")
 

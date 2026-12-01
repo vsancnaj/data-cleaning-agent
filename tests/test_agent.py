@@ -175,3 +175,52 @@ def test_outliers_are_flagged_not_changed():
     found = find_outliers(df)
     assert [o["column"] for o in found] == ["age"] and found[0]["examples"] == [250]
     assert df["age"].iloc[-1] == 250
+
+
+# ---------- found by the independent audit (any CSV, not just ours) ----------
+
+def test_ids_and_unique_names_are_never_invented():
+    df = pd.DataFrame({"emp_id": [1001.0, 1002.0, None, 1004.0], "name": ["Zoe", "Amy", None, "Bob"],
+                       "score": [5.0, 6.0, 7.0, 8.0]})
+    plan = choose_imputation(df)
+    assert plan["emp_id"]["method"] == "leave_blank"
+    assert plan["name"]["method"] == "leave_blank"
+
+
+def test_categories_with_many_blanks_are_not_guessed():
+    df = pd.DataFrame({"insured": ["yes", "no", "no", None, None, "yes", "no", None, "no", "yes"]})
+    assert choose_imputation(df)["insured"]["method"] == "leave_blank"  # 30% blank
+
+
+def test_phone_numbers_and_times_stay_text():
+    df = pd.DataFrame({"phone": ["5551234567", "5559876543", "5550001111"], "start": ["10:30", "11:45", "9:00 PM"]})
+    typed, _ = fix_data_types(df)
+    assert typed["phone"].dtype == object and typed["start"].dtype == object
+
+
+def test_spelling_variants_are_unified():
+    from data_cleaning_agent.utils import standardize_text
+    df = pd.DataFrame({"dept": ["ER", "er", "ER ", "Cardiology", "cardiology", "Cardiology", "-", "  "]})
+    tidy, changes = standardize_text(df)
+    assert tidy["dept"].tolist()[:6] == ["ER", "ER", "ER", "Cardiology", "Cardiology", "Cardiology"]
+    assert tidy["dept"].iloc[6:].isna().all() and changes
+
+
+def test_duplicates_made_by_filling_are_not_a_false_failure():
+    # 3 rows are twins of another row once their blank is filled with "x" (30% blank, under the limit)
+    before = pd.DataFrame({"a": ["x", None] * 3 + ["x", "y", "x", "y"], "i": ["0", "0", "1", "1", "2", "2", "3", "4", "5", "6"]})
+    plan = {"a": {"method": "mode", "value": "x", "reason": ""}}
+    after = before.fillna({"a": "x"}).drop_duplicates()
+    assert not [i for i in check_cleaning(before, after, imputation_plan=plan) if i["severity"] == "fail"]
+
+
+def test_duplicates_left_behind_fail():
+    before = pd.DataFrame({"a": [1.0, 1.0, 2.0]})
+    assert any(i["check"] == "duplicates_left" for i in check_cleaning(before, before.copy()))
+
+
+def test_llm_code_with_a_helper_function_runs():
+    helper = "```python\ndef helper(df):\n    return df.drop_duplicates()\n\n" + GOOD.split("```python\n")[1].replace(
+        "    df = df.drop_duplicates()", "    df = helper(df)")
+    agent = run([helper])
+    assert agent.response["data_cleaner_error"] is None

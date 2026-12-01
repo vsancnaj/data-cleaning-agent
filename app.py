@@ -7,7 +7,7 @@ import streamlit as st
 from dotenv import load_dotenv
 
 from data_cleaning_agent import LightweightDataCleaningAgent
-from data_cleaning_agent.utils import fix_data_types
+from data_cleaning_agent.utils import BLANK_MARKERS, fix_data_types, standardize_text
 from data_cleaning_agent.validation import find_outliers
 
 load_dotenv()
@@ -37,14 +37,26 @@ def missing_by_column(df: pd.DataFrame) -> pd.Series:
     return (df.isna().mean() * 100).round(1)
 
 
+def read_text_csv(source, **kwargs):
+    """Read every cell as text, so zip codes keep leading zeros. Detects commas, semicolons, tabs or pipes."""
+    head = source.read(4096)
+    source.seek(0)
+    if isinstance(head, bytes):
+        head = head.decode(kwargs.get("encoding", "utf-8"), errors="ignore")  # only to find the separator
+    first_line = head.splitlines()[0] if head.strip() else ""
+    sep = max(",;\t|", key=first_line.count) if first_line else ","
+    sep = sep if first_line.count(sep) else ","
+    return pd.read_csv(source, dtype=str, sep=sep, na_values=BLANK_MARKERS, **kwargs)
+
+
 def load_csv(source):
     """Read a CSV and return (DataFrame, error message)."""
     try:
         try:
-            df = pd.read_csv(source, dtype=str)  # text first, so zip codes keep leading zeros
+            df = read_text_csv(source)
         except UnicodeDecodeError:  # Excel on Windows often saves CSVs as latin-1
             source.seek(0)
-            df = pd.read_csv(source, dtype=str, encoding="latin-1")
+            df = read_text_csv(source, encoding="latin-1")
     except pd.errors.EmptyDataError:
         return None, "The file is empty."
     except Exception as e:  # broken quotes, not a CSV
@@ -79,9 +91,10 @@ with st.sidebar:
     st.divider()
     st.subheader("How it works")
     st.markdown(
-        "1. **Fix data types** (Python): `$50,000` becomes a number, text dates become dates, zip codes keep their zeros.\n"
+        "1. **Fix types and tidy text** (Python): `$50,000` becomes a number, text dates become dates, "
+        "zip codes and phone numbers stay text, `er` and `ER` become one spelling.\n"
         "2. **Plan how to fill blanks** (Python): median when there are outliers, average otherwise, "
-        "most common value for categories.\n"
+        "most common value for categories. IDs, names and dates are never invented.\n"
         "3. **Write the cleaning code** (AI): remove duplicates, drop columns over 40% empty, "
         "fill blanks with values computed from the data.\n"
         "4. **Check the AI's work** (Python): if a check fails, the problem goes back to the AI to fix."
@@ -156,6 +169,8 @@ if df_clean is None or df_clean.empty:
 elif fails:
     st.warning(f"Cleaned, but {len(fails)} check(s) still fail after {result['retries']} fix attempts. "
                "See \"Checks\" below before using this data.")
+elif [i for i in result["issues"] if i["check"] != "blanks_left"]:
+    st.info("Cleaned. Some results could not be fully checked: see \"Checks\" below.")
 else:
     st.success("Cleaned, and every check passed."
                + (f" The AI fixed its own code {result['retries']} time(s) to get there." if result["retries"] else ""))
@@ -171,8 +186,21 @@ dropped = [c for c in df_raw.columns if c not in df_clean.columns]
 steps = [f"Removed **{len(df_raw) - len(df_clean)}** rows (duplicates)."]
 steps.append(f"Dropped columns more than 40% empty: **{', '.join(dropped)}**." if dropped
              else "No column was more than 40% empty, so none were dropped.")
-steps += [f"Changed **{c.split(':')[0]}** from {c.split(': ')[1].replace(' -> ', ' to ')}."
-          for c in result["type_changes"] if c.split(":")[0] not in dropped]
+def describe_change(line: str) -> str:
+    """Turn 'age: text -> number' into a plain sentence. Column names may contain ':'."""
+    col = max((c for c in df_raw.columns if line.startswith(f"{c}: ")), key=len, default=None)
+    if col is None:
+        return line
+    what = line[len(col) + 2:]
+    if what.startswith("text -> "):
+        return f"Changed **{col}** from text to {what[len('text -> '):]}."
+    if what.startswith("kept as text"):
+        return f"Kept **{col}** as text{what[len('kept as text'):]}."
+    return f"**{col}**: {what}."
+
+
+steps += [describe_change(c) for c in result["type_changes"]
+          if not any(c.startswith(f"{d}: ") for d in dropped)]
 for col, p in result["plan"].items():
     if col in dropped:
         continue
@@ -182,13 +210,16 @@ for col, p in result["plan"].items():
         # Show the value that actually landed in the data (it was rounded to match the column)
         rows = df_raw.index[df_raw[col].isna()].intersection(df_clean.index)
         landed = df_clean.loc[rows, col].dropna()
-        value = landed.iloc[0] if len(landed) else p["value"]
+        if landed.empty:
+            steps.append(f"Planned to fill blanks in **{col}** with {METHOD_WORDS[p['method']]}, but they are still blank.")
+            continue
+        value = landed.iloc[0]
         value = value.item() if hasattr(value, "item") else value
         steps.append(f"Filled blanks in **{col}** with {METHOD_WORDS[p['method']]}, **{fmt(value)}**: {p['reason']}.")
 st.markdown("\n".join(f"- {s}" for s in steps))
 
 st.subheader("📈 Before vs after")
-real = fix_data_types(df_raw)[0]  # the raw data with types fixed, so numbers can be compared
+real = standardize_text(fix_data_types(df_raw)[0])[0]  # the raw data tidied like the agent does, so it can be compared
 c1, c2 = st.columns(2)
 with c1:
     st.caption("Blank % per column")

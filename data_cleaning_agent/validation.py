@@ -66,12 +66,17 @@ def check_cleaning(before: pd.DataFrame, after: pd.DataFrame, max_missing: float
     severity = "fail" if strict else "warn"
     issues = []
 
-    # Rows: only duplicates should be removed (5% slack for rows that became duplicates after filling)
+    # Rows: only duplicates should be removed. Filling blanks can turn two rows into twins,
+    # so count duplicates after applying the planned fills too.
     rows_removed = len(before) - len(after)
-    duplicates = int(before.duplicated().sum())
-    if rows_removed > duplicates + int(0.05 * len(before)):
+    duplicates = max(int(before.duplicated().sum()), _duplicates_after_fill(before, imputation_plan or {}))
+    if rows_removed > duplicates:
         issues.append(_issue(severity, "rows_lost", None,
             f"{rows_removed} rows were removed, but only {duplicates} were duplicates."))
+    left_over = int(after.duplicated().sum())
+    if left_over:
+        issues.append(_issue(severity, "duplicates_left", None,
+            f"{left_over} duplicate rows are still in the cleaned data. Remove them with drop_duplicates()."))
 
     labels_kept = after.index.isin(before.index).all()
     for col in before.columns:
@@ -83,7 +88,8 @@ def check_cleaning(before: pd.DataFrame, after: pd.DataFrame, max_missing: float
             continue
         if missing > max_missing:
             issues.append(_issue(severity, "column_kept", col,
-                f"Column '{col}' was kept but is {missing:.0%} missing (limit {max_missing:.0%})."))
+                f"Column '{col}' was kept but is {missing:.0%} missing (limit {max_missing:.0%}). "
+                "Keep only columns where data_raw.isna().mean() <= 0.4."))
 
         # Numbers and dates must not turn back into text
         was_typed = pd.api.types.is_numeric_dtype(before[col]) or pd.api.types.is_datetime64_any_dtype(before[col])
@@ -111,6 +117,18 @@ def check_cleaning(before: pd.DataFrame, after: pd.DataFrame, max_missing: float
     else:
         issues += _check_imputation(before, after, imputation_plan or {}, severity)
     return issues
+
+
+def _duplicates_after_fill(before, plan):
+    """How many rows are duplicates once the planned fill values (rounded like the data) are in."""
+    from .utils import round_like_original
+    values = {c: p["value"] for c, p in plan.items() if p["method"] != "leave_blank" and c in before.columns}
+    filled = before.fillna(values) if values else before
+    try:
+        filled = round_like_original(filled, before)
+    except Exception:
+        pass
+    return int(filled.duplicated().sum())
 
 
 def _check_imputation(before, after, plan, severity):
@@ -192,6 +210,11 @@ def check_rules(df: pd.DataFrame, rules: list):
         if kind == "range":
             if not pd.api.types.is_numeric_dtype(values) or pd.api.types.is_bool_dtype(values):
                 result(rule, False, None, f"'{col}' is not a number column ({values.dtype}), so a range rule cannot check it.")
+                continue
+            try:
+                rule = {**rule, **{k: float(rule[k]) for k in ("min", "max") if rule.get(k) is not None}}
+            except (TypeError, ValueError):
+                result(rule, False, None, f"The range rule for '{col}' needs numbers for min and max.")
                 continue
             bad = pd.Series(False, index=values.index)
             if rule.get("min") is not None:
