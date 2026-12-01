@@ -264,6 +264,9 @@ def test_rows_that_differ_only_by_blanks_are_one_row():
     df = pd.DataFrame({"name": names, "age": [30.0, 41.0, 29.0, 35.0, 50.0, None], "city": ["Austin"] * 6})
     out, changes = remove_near_duplicates(df)
     assert out["name"].tolist() == names[:5] and out["age"].notna().all() and changes
+    # the same full record twice plus a copy with a blank: the blank copy still merges
+    twice = pd.concat([df, df.iloc[[0]]], ignore_index=True)
+    assert len(remove_near_duplicates(twice)[0]) == 6
     # no identifying column: two coffees bought by Ann are two real purchases, both kept
     buys = pd.DataFrame({"buyer": ["Ann", "Ann", "Bo", "Bo", "Ann", "Bo"], "item": ["Coffee"] * 6,
                          "price": [3.5, None, 3.5, 4.0, 3.5, 3.5]})

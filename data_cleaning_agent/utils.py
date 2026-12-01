@@ -281,7 +281,7 @@ def remove_near_duplicates(df: pd.DataFrame):
     """
     Merge the same record entered twice, once with blank cells (Grace Lee twice, once with her age missing).
 
-    To be merged, a row with blanks must match exactly one fuller row on every filled cell, and those
+    To be merged, a row with blanks must match exactly one fuller record on every filled cell, and those
     cells must include an identifying column (one where almost every value is unique, like a name or
     an ID). Without one, two matching rows can be real separate records (two coffees bought by Ann),
     so they are kept. Rows that are completely empty are removed and reported separately.
@@ -300,8 +300,10 @@ def remove_near_duplicates(df: pd.DataFrame):
     if not blank.any().any():
         return df, changes
     # Text columns where almost every value is unique: names, emails, IDs (the repeat itself counts against it)
+    # Measured without exact copies, so one person entered several times does not hide the column.
+    distinct = df.drop_duplicates()
     identifying = [c for c in df.columns if df[c].dtype.kind in "OSU"
-                   and df[c].notna().sum() >= 5 and df[c].dropna().nunique() >= 0.8 * df[c].notna().sum()]
+                   and distinct[c].notna().sum() >= 5 and distinct[c].dropna().nunique() >= 0.7 * distinct[c].notna().sum()]
     if not identifying:
         return df, changes
     text = df.astype(str).where(~blank, None).to_numpy(dtype=object)
@@ -314,7 +316,8 @@ def remove_near_duplicates(df: pd.DataFrame):
         if not any(j in cols for j in id_pos) or len(cols) < df.shape[1] / 2:
             continue
         same = (text[:, cols] == text[r, cols]).all(axis=1) & (filled_count > filled_count[r])
-        if same.sum() == 1:
+        # Exactly one distinct fuller record (it may itself be in the file more than once)
+        if same.any() and len({tuple(row) for row in text[same]}) == 1:
             dropped.append(df.index[r])
     if dropped:
         df = df.drop(index=dropped)
