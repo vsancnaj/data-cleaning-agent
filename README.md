@@ -59,20 +59,27 @@ After every run, Python compares the data before and after.
 - Numbers or dates turned back into text
 - Blanks filled with something other than the planned value
 
-**Custom rules.** You pick these in the app, with no code. Rule types: number range, allowed values, never blank, unique. They report problems in the data (like an age of 250) and don't change it, because only you know the true value. Rules can be saved to and loaded from `rules.json`.
-
-When you give custom instructions, you are in charge, so built-in failures become warnings.
+**Unusual values.** After cleaning, the app lists numbers far outside a column's usual range (IQR rule), like an age of 250. They are flagged, not changed, because only you know if 250 is a typo or real. You don't set anything up: it runs on every file.
 
 **Result on the test file:** the LLM wrote the `thresh` bug in 3 of 3 runs. The checker caught it every time, and the LLM fixed it on the first retry.
 
-### 4. A redesigned Streamlit app
+### 4. A simpler Streamlit app
 
-- Before/after data quality metrics: rows, columns, blank cells, duplicates
-- Charts: blank % per column, before vs after
-- Sidebar: model, max fix attempts, custom instructions, validation rules
-- Tabs: cleaned data, what changed (type fixes and the fill plan with reasons), checks, charts, and the code the LLM wrote
-- Error handling: empty or unreadable files (including non-UTF-8), a missing API key, agent errors, and failed cleaning no longer shows "Done!"
-- Results stay on screen when you download
+My first version had many knobs: custom instructions, a rules builder, save/load rules, sample-file pickers. It felt like a settings panel, not a cleaning agent. The point is: upload messy data, get clean data, and understand what happened. So the app is now one flow:
+
+1. **Upload a CSV.** Any CSV, no sample pickers.
+2. **See your data:** rows, columns, blank cells, duplicates, blank % per column, a preview.
+3. **Click Clean my data.**
+4. **Get the clean data:** the same metrics with before/after changes, the table, and a download button.
+5. **What the agent did, in plain words:** rows removed, columns dropped, types changed, and how each column's blanks were filled and why.
+6. **Charts and flags:** blank % before vs after, and the unusual values.
+7. **Checks and code** in folded sections, for anyone who wants to look under the hood.
+
+The sidebar keeps only the model and the max fix attempts.
+
+Error handling: empty or unreadable files (including non-UTF-8), a missing API key, agent errors, and failed cleaning no longer shows "Done!".
+
+Custom instructions and custom rules still exist in the Python API (below) for developers, but not in the app.
 
 ### 5. Robustness fixes found in review
 
@@ -100,9 +107,9 @@ validate (Python)  ──check fails──→───────────�
 |---|---|
 | `data_cleaning_agent/data_cleaning_agent.py` | The agent: the LangGraph workflow and the prompts |
 | `data_cleaning_agent/utils.py` | Type fixing, fill plan, rounding, running and fixing LLM code |
-| `data_cleaning_agent/validation.py` | Built-in checks and custom rules |
+| `data_cleaning_agent/validation.py` | Built-in checks, unusual-value flags, custom rules (API) |
 | `app.py` | Streamlit interface |
-| `tests/test_agent.py` | 16 tests, using a fake LLM (free, no API key) |
+| `tests/test_agent.py` | 17 tests, using a fake LLM (free, no API key) |
 | `data/sample_data.csv` | Employee sample from the starter |
 | `data/messy_test_data.csv` | My test file: $ amounts, mixed dates, a 50% empty column, an impossible age |
 
@@ -111,7 +118,7 @@ validate (Python)  ──check fails──→───────────�
 - **Live runs:** each feature was run 3 times on 2 files with gpt-4o-mini, because the LLM writes different code each time.
 - **Held-out data:** a separate reviewer made 3 messy files I never saw (retail orders, weather stations, a survey) and tested the agent on them. This found the leading-zero and day/month bugs, which are now fixed.
 - **Independent code review** of every change.
-- **Automated tests:** `poetry run pytest` (16 tests, free).
+- **Automated tests:** `poetry run pytest` (17 tests, free).
 
 ## Setup
 
@@ -151,7 +158,7 @@ validate (Python)  ──check fails──→───────────�
 poetry run streamlit run app.py
 ```
 
-Pick a sample file or upload a CSV, optionally add rules, then click **Clean Data**.
+Upload a CSV (try `data/messy_test_data.csv`), then click **Clean my data**.
 
 ### Run the tests
 
@@ -205,7 +212,7 @@ agent.get_data_cleaner_function() # the code that ran
 ## Known limits and next steps
 
 - **Category text is not standardized.** `"austin"`, `"Austin "` and `"AUSTIN"` stay separate values, and typos like `"Portlnad"` stay. This would be the next feature.
-- **Outliers are reported, not removed.** A range rule flags them. Removing them is a judgment call that depends on the data.
+- **Outliers are flagged, not removed.** Removing them is a judgment call that depends on the data.
 - **Model-prep steps are out of scope:** one-hot encoding and over/undersampling depend on the model you train, so they belong in a later step, not in cleaning.
-- **The LLM's code runs on your machine without a sandbox.** It is shown in the Code tab, so you can read it before trusting the output. Don't run this on sensitive data or as a public service without isolating it.
+- **The LLM's code runs on your machine without a sandbox.** It is shown in the app under "The code the AI wrote", so you can read it before trusting the output. Don't run this on sensitive data or as a public service without isolating it.
 - Dates with mixed time zones stay as text.

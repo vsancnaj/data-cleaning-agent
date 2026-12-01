@@ -165,3 +165,11 @@ def test_rule_types():
     assert results[1]["bad_rows"] == 1
     assert results[2]["bad_rows"] is None and "not a number column" in results[2]["message"]
     assert not results[3]["passed"]
+
+
+def test_outliers_are_flagged_not_changed():
+    from data_cleaning_agent.validation import find_outliers
+    df = pd.DataFrame({"age": [30, 31, 32, 33, 34, 250], "score": [1, 2, 3, 4, 5, 6]})
+    found = find_outliers(df)
+    assert [o["column"] for o in found] == ["age"] and found[0]["examples"] == [250]
+    assert df["age"].iloc[-1] == 250

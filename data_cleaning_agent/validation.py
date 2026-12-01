@@ -143,6 +143,30 @@ def _check_imputation(before, after, plan, severity):
     return issues
 
 
+def find_outliers(df: pd.DataFrame, min_values: int = 5):
+    """
+    Flag unusual numbers with the IQR rule, so the user sees them without writing rules.
+    The data is not changed: only the user knows if 250 is a typo or real.
+
+    Returns
+    -------
+    list of dict
+        One per column with outliers: column, count, normal range (low, high) and example values.
+    """
+    found = []
+    for col in df.select_dtypes("number").columns:
+        values = df[col].dropna()
+        if pd.api.types.is_bool_dtype(values) or len(values) < min_values:
+            continue
+        q1, q3 = values.quantile(0.25), values.quantile(0.75)
+        low, high = q1 - 1.5 * (q3 - q1), q3 + 1.5 * (q3 - q1)
+        odd = values[(values < low) | (values > high)]
+        if len(odd):
+            found.append({"column": col, "count": len(odd), "low": low, "high": high,
+                          "examples": odd.drop_duplicates().head(5).tolist()})
+    return found
+
+
 def check_rules(df: pd.DataFrame, rules: list):
     """
     Check the user's custom rules on the cleaned data.

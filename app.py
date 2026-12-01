@@ -1,6 +1,5 @@
-"""Streamlit interface for the Data Cleaning Agent."""
+"""Streamlit interface for the Data Cleaning Agent: upload a CSV, get clean data and see what changed."""
 
-import json
 import os
 
 import pandas as pd
@@ -9,33 +8,27 @@ from dotenv import load_dotenv
 
 from data_cleaning_agent import LightweightDataCleaningAgent
 from data_cleaning_agent.utils import fix_data_types
-from data_cleaning_agent.validation import RULE_TYPES
+from data_cleaning_agent.validation import find_outliers
 
 load_dotenv()
 
 st.set_page_config(page_title="Data Cleaning Agent", page_icon="🧹", layout="wide")
 
-SAMPLES = {
-    "Sample data (employees)": "data/sample_data.csv",
-    "Messy test data ($ amounts, mixed dates, outlier)": "data/messy_test_data.csv",
-}
-RULE_LABELS = {
-    "range": "Number range (min / max)",
-    "allowed_values": "Allowed values only",
-    "not_blank": "Never blank",
-    "unique": "No repeats (unique)",
+METHOD_WORDS = {
+    "median": "the middle value (median)",
+    "mean": "the average (mean)",
+    "mode": "the most common value (mode)",
+    "leave_blank": "left blank",
 }
 
 
 # ---------- helpers ----------
 
 def quality_metrics(df: pd.DataFrame) -> dict:
-    cells = df.size or 1
     return {
         "Rows": len(df),
         "Columns": df.shape[1],
         "Blank cells": int(df.isna().sum().sum()),
-        "Blank %": round(100 * df.isna().sum().sum() / cells, 1),
         "Duplicate rows": int(df.duplicated().sum()),
     }
 
@@ -50,159 +43,80 @@ def load_csv(source):
         try:
             df = pd.read_csv(source, dtype=str)  # text first, so zip codes keep leading zeros
         except UnicodeDecodeError:  # Excel on Windows often saves CSVs as latin-1
-            if hasattr(source, "seek"):
-                source.seek(0)
+            source.seek(0)
             df = pd.read_csv(source, dtype=str, encoding="latin-1")
     except pd.errors.EmptyDataError:
         return None, "The file is empty."
-    except Exception as e:  # bad encoding, broken quotes, not a CSV
+    except Exception as e:  # broken quotes, not a CSV
         return None, f"Could not read this file as a CSV: {e}"
     if df.empty or df.shape[1] == 0:
         return None, "The file has headers but no rows."
     return df, None
 
 
-def reset_results():
-    st.session_state.pop("result", None)
+def show_metrics(now: dict, before: dict = None):
+    for col, label in zip(st.columns(len(now)), now):
+        delta = None if before is None else now[label] - before[label]
+        col.metric(label, now[label], delta=delta or None, delta_color="inverse")
 
 
-# ---------- sidebar: settings ----------
+def fmt(value) -> str:
+    if isinstance(value, float):
+        return f"{value:,.2f}".rstrip("0").rstrip(".")
+    return str(value)
 
-st.session_state.setdefault("rules", [])
+
+# ---------- sidebar: only the settings that matter ----------
 
 with st.sidebar:
     st.header("⚙️ Settings")
     has_key = bool(os.getenv("OPENAI_API_KEY"))
-    if has_key:
-        st.success("OpenAI key found")
-    else:
+    if not has_key:
         st.error("No OpenAI key. Add OPENAI_API_KEY to your .env file (see .env.example), then restart.")
-    model_name = st.selectbox("Model", ["gpt-4o-mini", "gpt-4o"], help="gpt-4o-mini is cheaper and fine for this.")
+    model_name = st.selectbox("Model", ["gpt-4o-mini", "gpt-4o"], help="gpt-4o-mini is cheaper and works well here.")
     max_retries = st.slider("Max fix attempts", 0, 5, 3,
-                            help="If the code crashes or fails a check, the AI gets this many tries to fix it.")
-    user_instructions = st.text_area(
-        "Custom instructions (optional)",
-        placeholder="e.g. Standardize department names to Title Case",
-        help="Extra instructions for the AI. With custom instructions, column checks become warnings.",
-    )
-
-    st.divider()
-    st.subheader("📏 Your validation rules")
-    if st.session_state.rules:
-        for i, rule in enumerate(st.session_state.rules):
-            c1, c2 = st.columns([5, 1])
-            details = {k: v for k, v in rule.items() if k not in ("column", "type")}
-            c1.caption(f"**{rule['column']}**: {RULE_LABELS[rule['type']]} {details or ''}")
-            if c2.button("✕", key=f"del_rule_{i}", help="Remove this rule"):
-                st.session_state.rules.pop(i)
-                st.rerun()
-        st.download_button("Save rules (rules.json)", json.dumps(st.session_state.rules, indent=2),
-                           file_name="rules.json", mime="application/json")
-    else:
-        st.caption("No rules yet. Add them below the data preview.")
-    rules_file = st.file_uploader("Load rules.json", type=["json"], key="rules_upload")
-    if rules_file is not None and st.session_state.get("rules_loaded") != rules_file.file_id:
-        try:
-            loaded = json.load(rules_file)
-            assert isinstance(loaded, list) and all(r.get("type") in RULE_TYPES and "column" in r for r in loaded)
-            st.session_state.rules = loaded
-            st.session_state.rules_loaded = rules_file.file_id
-            st.rerun()
-        except Exception:
-            st.error("That rules file is not valid.")
+                            help="If the AI's code crashes or fails a check, it gets this many tries to fix it.")
 
 
-# ---------- main: load data ----------
+# ---------- main ----------
 
 st.title("🧹 Data Cleaning Agent")
-st.caption("Python fixes types and picks how to fill blanks. The AI writes the cleaning code. "
-           "Python checks the result and sends mistakes back to the AI.")
+st.markdown(
+    "Upload a messy CSV and get a clean one back. The agent:\n"
+    "1. **Fixes data types**: `$50,000` becomes a number, text dates become dates, zip codes keep their zeros.\n"
+    "2. **Plans how to fill blanks**: median when there are outliers, average otherwise, most common value for categories.\n"
+    "3. **Asks the AI to write the cleaning code**: remove duplicates, drop mostly empty columns, fill blanks.\n"
+    "4. **Checks the AI's work**: if a check fails, the problem goes back to the AI to fix."
+)
 
-source = st.radio("Data", ["Upload a CSV", *SAMPLES], horizontal=True, on_change=reset_results)
-if source == "Upload a CSV":
-    uploaded = st.file_uploader("Upload CSV file", type=["csv"], on_change=reset_results)
-    if uploaded is None:
-        st.stop()
-    df_raw, load_error = load_csv(uploaded)
-else:
-    df_raw, load_error = load_csv(SAMPLES[source])
+uploaded = st.file_uploader("Upload a CSV", type=["csv"], on_change=lambda: st.session_state.pop("result", None))
+if uploaded is None:
+    st.stop()
 
+df_raw, load_error = load_csv(uploaded)
 if load_error:
     st.error(load_error)
     st.stop()
 
-# ---------- before: data quality ----------
-
-st.subheader("📊 Before cleaning")
+st.subheader("📊 Your data")
 before = quality_metrics(df_raw)
-for col, (label, value) in zip(st.columns(len(before)), before.items()):
-    col.metric(label, value)
-
+show_metrics(before)
 left, right = st.columns(2)
 with left:
     st.caption("Blank % per column")
     st.bar_chart(missing_by_column(df_raw), horizontal=True, height=250)
 with right:
-    st.caption("Column types as read from the file")
-    st.dataframe(pd.DataFrame({"type": df_raw.dtypes.astype(str), "example": df_raw.iloc[0].astype(str)}),
-                 height=250)
-
-with st.expander("Preview raw data"):
+    st.caption("Preview")
     st.dataframe(df_raw, height=250)
 
-# ---------- add a rule ----------
-
-df_typed, _ = fix_data_types(df_raw)  # rules see the same types the checks will see
-
-with st.expander("➕ Add a validation rule"):
-    r1, r2 = st.columns(2)
-    rule_type = r2.selectbox("Rule", RULE_TYPES, format_func=RULE_LABELS.get, key="rule_type")
-    if rule_type == "range":
-        column_choices = [c for c in df_typed.columns
-                          if pd.api.types.is_numeric_dtype(df_typed[c]) and not pd.api.types.is_bool_dtype(df_typed[c])]
-    else:
-        column_choices = list(df_typed.columns)
-    rule_col = r1.selectbox("Column", column_choices, key="rule_col")
-    new_rule = {"column": rule_col, "type": rule_type}
-    valid = rule_col is not None
-    if not valid:
-        st.caption("This file has no number columns for a range rule.")
-    elif rule_type == "range":
-        m1, m2 = st.columns(2)
-        new_rule["min"] = m1.number_input("Min", value=float(df_typed[rule_col].min()), key="rule_min")
-        new_rule["max"] = m2.number_input("Max", value=float(df_typed[rule_col].max()), key="rule_max")
-        if new_rule["min"] > new_rule["max"]:
-            st.error("Min must be smaller than max.")
-            valid = False
-    elif rule_type == "allowed_values":
-        options = [v.item() if hasattr(v, "item") else v for v in df_typed[rule_col].dropna().unique()]
-        try:
-            options = sorted(options)
-        except TypeError:  # mixed types cannot be sorted
-            pass
-        new_rule["values"] = st.multiselect("Allowed values", options, default=options[:20], key="rule_values")
-    if st.button("Add rule", disabled=not valid):
-        st.session_state.rules.append(new_rule)
-        st.rerun()
-
-# ---------- run ----------
-
-settings = json.dumps([source, user_instructions.strip(), st.session_state.rules, model_name, max_retries],
-                      default=str, sort_keys=True)
-
-if st.button("🧹 Clean Data", type="primary", disabled=not has_key):
+if st.button("🧹 Clean my data", type="primary", disabled=not has_key):
     with st.status("Cleaning...", expanded=True) as status:
         try:
             from langchain_openai import ChatOpenAI
 
             st.write("Fixing types, planning fills, asking the AI for code, checking the result...")
             agent = LightweightDataCleaningAgent(model=ChatOpenAI(model=model_name, temperature=0), log=True)
-            agent.invoke_agent(
-                data_raw=df_raw,
-                user_instructions=user_instructions.strip() or None,
-                validation_rules=st.session_state.rules,
-                max_retries=max_retries,
-            )
+            agent.invoke_agent(data_raw=df_raw, max_retries=max_retries)
             st.session_state.result = {
                 "cleaned": agent.get_data_cleaned(),
                 "code": agent.get_data_cleaner_function(),
@@ -210,22 +124,18 @@ if st.button("🧹 Clean Data", type="primary", disabled=not has_key):
                 "retries": agent.response.get("retry_count", 0),
                 "type_changes": agent.get_data_type_changes(),
                 "plan": agent.get_imputation_plan(),
-                "report": agent.get_validation_report(),
-                "settings": settings,
+                "issues": agent.get_validation_report()["issues"],
             }
             status.update(label="Finished", state="complete")
         except Exception as e:  # network, bad key, rate limit, unexpected bugs
-            st.session_state.result = {"crash": str(e), "settings": settings}
+            st.session_state.result = {"crash": str(e)}
             status.update(label="Failed", state="error")
 
 result = st.session_state.get("result")
 if not result:
     st.stop()
 
-# ---------- after: results ----------
-
-if result.get("settings") != settings:
-    st.info("You changed the data, rules or settings since this run. Click Clean Data again to update the results below.")
+# ---------- results ----------
 
 if "crash" in result:
     st.error(f"The agent stopped with an error: {result['crash']}")
@@ -233,8 +143,7 @@ if "crash" in result:
     st.stop()
 
 df_clean = result["cleaned"]
-fails = [i for i in result["report"]["issues"] if i["severity"] == "fail"]
-
+fails = [i for i in result["issues"] if i["severity"] == "fail"]
 if df_clean is None or df_clean.empty:
     st.error(f"Cleaning failed after {result['retries']} fix attempts. No cleaned data was produced.")
     if result["error"]:
@@ -242,77 +151,62 @@ if df_clean is None or df_clean.empty:
     st.stop()
 elif fails:
     st.warning(f"Cleaned, but {len(fails)} check(s) still fail after {result['retries']} fix attempts. "
-               "Review the Checks tab before using this data.")
+               "See \"Checks\" below before using this data.")
 else:
-    st.success("Cleaned and all built-in checks pass."
-               + (f" The AI needed {result['retries']} fix attempt(s)." if result["retries"] else ""))
+    st.success("Cleaned, and every check passed."
+               + (f" The AI fixed its own code {result['retries']} time(s) to get there." if result["retries"] else ""))
 
-st.subheader("✨ After cleaning")
-after = quality_metrics(df_clean)
-for col, label in zip(st.columns(len(after)), after):
-    delta = after[label] - before[label]
-    col.metric(label, after[label], delta=round(delta, 1) if delta else None, delta_color="inverse")
+st.subheader("✨ Clean data")
+show_metrics(quality_metrics(df_clean), before)
+st.dataframe(df_clean, height=350)
+st.download_button("⬇️ Download clean CSV", df_clean.to_csv(index=False),
+                   file_name="cleaned_data.csv", mime="text/csv", type="primary")
 
-tab_data, tab_changes, tab_checks, tab_charts, tab_code = st.tabs(
-    ["Cleaned data", "What changed", "Checks", "Charts", "Code"])
-
-with tab_data:
-    st.dataframe(df_clean, height=400)
-    st.download_button("Download cleaned CSV", df_clean.to_csv(index=False),
-                       file_name="cleaned_data.csv", mime="text/csv")
-
-with tab_changes:
-    dropped = [c for c in df_raw.columns if c not in df_clean.columns]
-    st.markdown(f"**Rows removed:** {len(df_raw) - len(df_clean)}  \n"
-                f"**Columns removed:** {', '.join(dropped) if dropped else 'none'}")
-    st.markdown("**Data types fixed (Python):**")
-    if result["type_changes"]:
-        for change in result["type_changes"]:
-            st.markdown(f"- {change}")
+st.subheader("🔍 What the agent did")
+dropped = [c for c in df_raw.columns if c not in df_clean.columns]
+steps = [f"Removed **{len(df_raw) - len(df_clean)}** rows (duplicates)."]
+steps.append(f"Dropped columns more than 40% empty: **{', '.join(dropped)}**." if dropped
+             else "No column was more than 40% empty, so none were dropped.")
+steps += [f"Changed **{c.split(':')[0]}** from {c.split(': ')[1].replace(' -> ', ' to ')}."
+          for c in result["type_changes"] if c.split(":")[0] not in dropped]
+for col, p in result["plan"].items():
+    if col in dropped:
+        continue
+    if p["method"] == "leave_blank":
+        steps.append(f"Left blanks in **{col}** empty: {p['reason']}.")
     else:
-        st.caption("No text columns needed converting.")
-    st.markdown("**How blanks were filled (Python picks, the AI applies):**")
-    if result["plan"]:
-        st.dataframe(pd.DataFrame([
-            {"column": c, "method": p["method"],
-             "value": "" if p["value"] is None else (f"{p['value']:,.2f}" if isinstance(p["value"], float) else str(p["value"])),
-             "why": p["reason"]}
-            for c, p in result["plan"].items()
-        ]), hide_index=True)
-    else:
-        st.caption("No blanks to fill.")
+        # Show the value that actually landed in the data (it was rounded to match the column)
+        rows = df_raw.index[df_raw[col].isna()].intersection(df_clean.index)
+        landed = df_clean.loc[rows, col].dropna()
+        value = landed.iloc[0] if len(landed) else p["value"]
+        value = value.item() if hasattr(value, "item") else value
+        steps.append(f"Filled blanks in **{col}** with {METHOD_WORDS[p['method']]}, **{fmt(value)}**: {p['reason']}.")
+st.markdown("\n".join(f"- {s}" for s in steps))
 
-with tab_checks:
-    st.markdown("**Built-in checks** (a failure is sent back to the AI to fix)")
-    issues = result["report"]["issues"]
-    if not issues:
-        st.success("All built-in checks pass.")
-    for issue in issues:
-        (st.error if issue["severity"] == "fail" else st.warning)(issue["message"])
-    st.markdown("**Your rules** (reported to you, the data is not changed)")
-    if not result["report"]["rules"]:
-        st.caption("No rules. Add some under the data preview.")
-    for r in result["report"]["rules"]:
-        (st.success if r["passed"] else st.error)(r["message"])
-
-with tab_charts:
+left, right = st.columns(2)
+with left:
     st.caption("Blank % per column, before vs after")
-    st.bar_chart(pd.DataFrame({"before": missing_by_column(df_raw),
-                               "after": missing_by_column(df_clean)}), horizontal=True, stack=False)
-    numeric = [c for c in df_clean.select_dtypes("number").columns]
-    if numeric:
-        pick = st.selectbox("Compare a number column", numeric)
-        b, a = st.columns(2)
-        b.caption("Before")
-        if pick in df_typed.columns:
-            b.dataframe(df_typed[pick].describe().round(2))
-        else:
-            b.caption("This column was created during cleaning.")
-        a.caption("After")
-        a.dataframe(df_clean[pick].describe().round(2))
+    st.bar_chart(pd.DataFrame({"before": missing_by_column(df_raw), "after": missing_by_column(df_clean)}),
+                 horizontal=True, stack=False, height=300)
+with right:
+    st.caption("⚠️ Values that look unusual (not changed, only you know if they are mistakes)")
+    # Judge only the real values, before blanks were filled (filled values narrow the usual range)
+    real = fix_data_types(df_raw)[0]
+    outliers = find_outliers(real[[c for c in real.columns if c in df_clean.columns]])
+    if outliers:
+        for o in outliers:
+            st.markdown(f"- **{o['column']}**: {o['count']} value(s) outside the usual range "
+                        f"({fmt(o['low'])} to {fmt(o['high'])}), e.g. {', '.join(fmt(v) for v in o['examples'])}")
+    else:
+        st.markdown("Nothing unusual found in the number columns.")
 
-with tab_code:
-    st.caption(f"The code the AI wrote{' (after fixes)' if result['retries'] else ''}. "
-               "It runs on your machine, so read it before trusting it.")
+with st.expander(f"✅ Checks ({len(result['issues'])} notes)" if result["issues"] else "✅ Checks (all passed)"):
+    st.caption("Python compares the data before and after. A failure goes back to the AI to fix.")
+    if not result["issues"]:
+        st.markdown("Rows, columns, existing values, types and filled values are all as planned.")
+    for issue in result["issues"]:
+        (st.error if issue["severity"] == "fail" else st.warning)(issue["message"])
+
+with st.expander("🐍 The code the AI wrote"):
+    st.caption("It runs on your machine, so read it before trusting it.")
     st.code(result["code"] or "", language="python")
-    st.download_button("Download code", result["code"] or "", file_name="data_cleaner.py")
