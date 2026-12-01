@@ -76,18 +76,22 @@ with st.sidebar:
     model_name = st.selectbox("Model", ["gpt-4o-mini", "gpt-4o"], help="gpt-4o-mini is cheaper and works well here.")
     max_retries = st.slider("Max fix attempts", 0, 5, 3,
                             help="If the AI's code crashes or fails a check, it gets this many tries to fix it.")
+    st.divider()
+    st.subheader("How it works")
+    st.markdown(
+        "1. **Fix data types** (Python): `$50,000` becomes a number, text dates become dates, zip codes keep their zeros.\n"
+        "2. **Plan how to fill blanks** (Python): median when there are outliers, average otherwise, "
+        "most common value for categories.\n"
+        "3. **Write the cleaning code** (AI): remove duplicates, drop columns over 40% empty, "
+        "fill blanks with values computed from the data.\n"
+        "4. **Check the AI's work** (Python): if a check fails, the problem goes back to the AI to fix."
+    )
 
 
 # ---------- main ----------
 
 st.title("🧹 Data Cleaning Agent")
-st.markdown(
-    "Upload a messy CSV and get a clean one back. The agent:\n"
-    "1. **Fixes data types**: `$50,000` becomes a number, text dates become dates, zip codes keep their zeros.\n"
-    "2. **Plans how to fill blanks**: median when there are outliers, average otherwise, most common value for categories.\n"
-    "3. **Asks the AI to write the cleaning code**: remove duplicates, drop mostly empty columns, fill blanks.\n"
-    "4. **Checks the AI's work**: if a check fails, the problem goes back to the AI to fix."
-)
+st.caption("Upload a messy CSV and get a clean one back. How it works is in the sidebar.")
 
 uploaded = st.file_uploader("Upload a CSV", type=["csv"], on_change=lambda: st.session_state.pop("result", None))
 if uploaded is None:
@@ -106,7 +110,7 @@ with left:
     st.caption("Blank % per column")
     st.bar_chart(missing_by_column(df_raw), horizontal=True, height=250)
 with right:
-    st.caption("Preview")
+    st.caption("Preview (empty cells show as None)")
     st.dataframe(df_raw, height=250)
 
 if st.button("🧹 Clean my data", type="primary", disabled=not has_key):
@@ -183,22 +187,44 @@ for col, p in result["plan"].items():
         steps.append(f"Filled blanks in **{col}** with {METHOD_WORDS[p['method']]}, **{fmt(value)}**: {p['reason']}.")
 st.markdown("\n".join(f"- {s}" for s in steps))
 
-left, right = st.columns(2)
-with left:
-    st.caption("Blank % per column, before vs after")
+st.subheader("📈 Before vs after")
+real = fix_data_types(df_raw)[0]  # the raw data with types fixed, so numbers can be compared
+c1, c2 = st.columns(2)
+with c1:
+    st.caption("Blank % per column")
     st.bar_chart(pd.DataFrame({"before": missing_by_column(df_raw), "after": missing_by_column(df_clean)}),
                  horizontal=True, stack=False, height=300)
-with right:
-    st.caption("⚠️ Values that look unusual (not changed, only you know if they are mistakes)")
-    # Judge only the real values, before blanks were filled (filled values narrow the usual range)
-    real = fix_data_types(df_raw)[0]
-    outliers = find_outliers(real[[c for c in real.columns if c in df_clean.columns]])
-    if outliers:
-        for o in outliers:
-            st.markdown(f"- **{o['column']}**: {o['count']} value(s) outside the usual range "
-                        f"({fmt(o['low'])} to {fmt(o['high'])}), e.g. {', '.join(fmt(v) for v in o['examples'])}")
-    else:
-        st.markdown("Nothing unusual found in the number columns.")
+with c2:
+    st.caption("Rows, blank cells and duplicates")
+    st.bar_chart(pd.DataFrame({"before": before, "after": quality_metrics(df_clean)}).drop("Columns"),
+                 stack=False, height=300)
+
+kept = [c for c in df_clean.columns if c in real.columns]
+pick = st.selectbox("Compare one column", kept, key="compare_col")
+before_col, after_col = real[pick], df_clean[pick]
+st.caption(f"Blank cells in {pick}: {int(before_col.isna().sum())} before, {int(after_col.isna().sum())} after")
+if pd.api.types.is_numeric_dtype(before_col) and not pd.api.types.is_bool_dtype(before_col):
+    # Same bins for both, so the bars line up: you can see where the filled values landed
+    edges = pd.cut(pd.concat([before_col, after_col]).dropna(), bins=10, retbins=True)[1]
+    hist = pd.DataFrame({name: pd.cut(col, edges, include_lowest=True).value_counts(sort=False)
+                         for name, col in (("before", before_col), ("after", after_col))})
+    hist.index = [f"{fmt(i.left)} to {fmt(i.right)}" for i in hist.index]
+    st.bar_chart(hist, stack=False, height=300)
+else:
+    def counts(col):
+        return col.astype(object).where(col.notna(), "(blank)").astype(str).value_counts()
+    both = pd.DataFrame({"before": counts(before_col), "after": counts(after_col)}).fillna(0)
+    st.bar_chart(both.sort_values("before", ascending=False).head(15), horizontal=True, stack=False, height=300)
+
+st.caption("⚠️ Values that look unusual (not changed, only you know if they are mistakes)")
+# Judge only the real values, before blanks were filled (filled values narrow the usual range)
+outliers = find_outliers(real[kept])
+if outliers:
+    for o in outliers:
+        st.markdown(f"- **{o['column']}**: {o['count']} value(s) outside the usual range "
+                    f"({fmt(o['low'])} to {fmt(o['high'])}), e.g. {', '.join(fmt(v) for v in o['examples'])}")
+else:
+    st.markdown("Nothing unusual found in the number columns.")
 
 with st.expander(f"✅ Checks ({len(result['issues'])} notes)" if result["issues"] else "✅ Checks (all passed)"):
     st.caption("Python compares the data before and after. A failure goes back to the AI to fix.")

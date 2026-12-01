@@ -25,16 +25,18 @@ def fake_code(body: str) -> str:
     return f"```python\ndef data_cleaner(data_raw):\n    import pandas as pd\n    df = data_raw.copy()\n{body}\n    return df\n```"
 
 
-# Follows the fill plan for the messy file (age median 34, etc.)
+# Follows the fill plan for the messy file, computing each value from the data
 GOOD = fake_code(
     "    df = df.loc[:, df.isna().mean() <= 0.4]\n"
-    "    df = df.fillna({'age': 34.0, 'salary': 60712.5, 'rating': 4.111111111111112, 'city': df['city'].mode()[0]})\n"
+    "    for col, how in {'age': 'median', 'salary': 'mean', 'rating': 'mean'}.items():\n"
+    "        df[col] = df[col].fillna(getattr(df[col], how)())\n"
+    "    df['city'] = df['city'].fillna(df['city'].mode()[0])\n"
     "    df = df.drop_duplicates()"
 )
 # The real bug gpt-4o-mini wrote: thresh keeps columns up to 60% empty
 THRESH_BUG = GOOD.replace("df.loc[:, df.isna().mean() <= 0.4]", "df.dropna(thresh=0.4 * len(df), axis=1)")
 # Fills age with the average, which the 250 outlier pulls up to 45
-USES_MEAN = GOOD.replace("'age': 34.0", "'age': df['age'].mean()")
+USES_MEAN = GOOD.replace("{'age': 'median'", "{'age': 'mean'")
 SYNTAX_ERROR = "```python\ndef data_cleaner(data_raw)\n    return data_raw\n```"
 
 

@@ -206,7 +206,9 @@ def format_imputation_plan(plan: dict) -> str:
         if p["method"] == "leave_blank":
             lines.append(f"- {col}: leave blanks as they are")
         else:
-            lines.append(f"- {col}: fill blanks with {p['value']!r} ({p['method']})")
+            how = {"median": f"df['{col}'].median()", "mean": f"df['{col}'].mean()",
+                   "mode": f"df['{col}'].mode()[0]"}[p["method"]]
+            lines.append(f"- {col}: fill blanks with the {p['method']}, computed from the data: {how}")
     return "\n".join(lines)
 
 

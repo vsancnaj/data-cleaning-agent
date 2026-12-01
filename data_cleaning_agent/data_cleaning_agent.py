@@ -297,9 +297,14 @@ def make_lightweight_data_cleaning_agent(
             You are a Data Cleaning Agent. Create a {function_name}() function to clean the data.
 
             Basic Cleaning Steps to implement:
-            1. Remove columns with more than 40% missing values
-            2. Fill missing values using exactly this plan. Use these values, do not compute your own:
+            1. Remove columns with more than 40% missing values.
+               Compute this from the data: a column's missing share is its blank cells divided by the number of rows.
+               Careful: dropna(thresh=n) keeps columns with at least n FILLED cells, not at most n blank cells.
+            2. Fill missing values using this plan (the method for each column was chosen for you):
             {imputation_plan}
+               Compute every fill value from the data with pandas, before removing duplicates.
+               Never type a number or a text value into the code.
+               Assign the result back, like df[col] = df[col].fillna(value). Do not use inplace=True on a column.
             3. Remove duplicate rows
 
             Data types are already fixed before you see the data, and numbers are rounded after your code runs.
