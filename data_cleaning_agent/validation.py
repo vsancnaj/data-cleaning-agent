@@ -27,7 +27,8 @@ def _issue(severity, check, column, message):
     return {"severity": severity, "check": check, "column": column, "message": message}
 
 
-def check_cleaning(before: pd.DataFrame, after: pd.DataFrame, max_missing: float = 0.4, strict_columns: bool = True):
+def check_cleaning(before: pd.DataFrame, after: pd.DataFrame, max_missing: float = 0.4, strict_columns: bool = True,
+                   imputation_plan: dict = None):
     """
     Compare the data before and after cleaning.
 
@@ -41,6 +42,8 @@ def check_cleaning(before: pd.DataFrame, after: pd.DataFrame, max_missing: float
         Columns with a larger share of missing values should be dropped, and only those.
     strict_columns : bool, default True
         When False (the user gave custom instructions), column problems are warnings, not failures.
+    imputation_plan : dict, optional
+        From utils.choose_imputation. Checks the blanks were filled with the planned values.
 
     Returns
     -------
@@ -87,6 +90,38 @@ def check_cleaning(before: pd.DataFrame, after: pd.DataFrame, max_missing: float
         if left and not pd.api.types.is_datetime64_any_dtype(after[col]):
             issues.append(_issue("warn", "blanks_left", col, f"Column '{col}' still has {left} blank cells."))
 
+    issues += _check_imputation(before, after, imputation_plan or {}, column_severity)
+    return issues
+
+
+def _check_imputation(before, after, plan, severity):
+    """Were the blanks filled with the planned value (median, mean, mode...)?"""
+    issues = []
+    if not after.index.isin(before.index).all():
+        return [_issue("warn", "fill_not_checked", None, "Row labels changed, so the fill values could not be checked.")]
+    for col, p in plan.items():
+        if col not in after.columns:
+            continue
+        rows = before.index[before[col].isna()].intersection(after.index)
+        if rows.empty:
+            continue
+        filled = after.loc[rows, col]
+        if p["method"] == "leave_blank":
+            if filled.notna().any():
+                issues.append(_issue(severity, "fill_wrong", col,
+                    f"Column '{col}': blanks should stay blank ({p['reason']}), but {int(filled.notna().sum())} were filled."))
+            continue
+        expected = p["value"]
+        if isinstance(expected, (int, float)):
+            numbers = pd.to_numeric(filled, errors="coerce")
+            tolerance = max(0.5, 0.01 * abs(expected))  # rounding happens after filling
+            wrong = numbers.isna() | ((numbers - expected).abs() > tolerance)
+        else:
+            wrong = filled != expected
+        if wrong.any():
+            got = filled[wrong].iloc[0]
+            issues.append(_issue(severity, "fill_wrong", col,
+                f"Column '{col}': blanks should be filled with {expected!r} ({p['method']}), but got {got!r}."))
     return issues
 
 

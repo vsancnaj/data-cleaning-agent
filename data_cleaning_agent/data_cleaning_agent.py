@@ -15,6 +15,8 @@ from .utils import (
     execute_agent_code,
     fix_agent_code,
     fix_data_types,
+    choose_imputation,
+    format_imputation_plan,
     round_like_original,
 )
 from .validation import check_cleaning, check_rules
@@ -149,6 +151,13 @@ class LightweightDataCleaningAgent:
                 "rules": self.response.get("rule_results", []),
             }
 
+    def get_imputation_plan(self):
+        """
+        Retrieves how each column's blanks were filled: method, value and reason.
+        """
+        if self.response:
+            return self.response.get("imputation_plan", {})
+
     def get_data_type_changes(self):
         """
         Retrieves the plain-English list of columns whose data type was fixed.
@@ -208,6 +217,7 @@ def make_lightweight_data_cleaning_agent(
         data_raw: dict
         data_typed: dict
         data_type_changes: list
+        imputation_plan: dict
         data_cleaned: dict
         data_cleaner_function: str
         data_cleaner_function_path: str
@@ -227,7 +237,11 @@ def make_lightweight_data_cleaning_agent(
         logger.info("Fixing data types")
         df = pd.DataFrame.from_dict(state.get("data_raw"))
         df_typed, changes = fix_data_types(df)
-        return {"data_typed": df_typed.to_dict(), "data_type_changes": changes}
+        return {
+            "data_typed": df_typed.to_dict(),
+            "data_type_changes": changes,
+            "imputation_plan": choose_imputation(df_typed),  # Python picks median/mean/mode per column
+        }
 
     def round_numbers_step(state: GraphState):
         """
@@ -254,7 +268,11 @@ def make_lightweight_data_cleaning_agent(
             return {}
         before = pd.DataFrame.from_dict(state.get("data_typed"))
         after = pd.DataFrame.from_dict(cleaned)
-        issues = check_cleaning(before, after, strict_columns=not state.get("user_instructions"))
+        issues = check_cleaning(
+            before, after,
+            strict_columns=not state.get("user_instructions"),
+            imputation_plan=state.get("imputation_plan"),
+        )
         rule_results = check_rules(after, state.get("validation_rules"))
         fails = [i["message"] for i in issues if i["severity"] == "fail"]
         error = None
@@ -280,11 +298,12 @@ def make_lightweight_data_cleaning_agent(
 
             Basic Cleaning Steps to implement:
             1. Remove columns with more than 40% missing values
-            2. Impute missing values (mean for numeric, mode for categorical)
+            2. Fill missing values using exactly this plan. Use these values, do not compute your own:
+            {imputation_plan}
             3. Remove duplicate rows
 
             Data types are already fixed before you see the data, and numbers are rounded after your code runs.
-            Do not convert or round columns yourself.
+            Do not convert or round columns yourself. Do not reset or change the index.
 
             User Instructions:
             {user_instructions}
@@ -302,7 +321,7 @@ def make_lightweight_data_cleaning_agent(
 
             Important: Ensure fit_transform() outputs are flattened with .ravel() when assigning to DataFrame columns.
             """,
-            input_variables=["user_instructions", "all_datasets_summary", "function_name"]
+            input_variables=["user_instructions", "all_datasets_summary", "function_name", "imputation_plan"]
         )
 
         data_cleaning_agent = data_cleaning_prompt | model | PythonOutputParser()
@@ -310,7 +329,8 @@ def make_lightweight_data_cleaning_agent(
         response = data_cleaning_agent.invoke({
             "user_instructions": state.get("user_instructions") or "Follow the basic cleaning steps.",
             "all_datasets_summary": dataset_summary,
-            "function_name": function_name
+            "function_name": function_name,
+            "imputation_plan": format_imputation_plan(state.get("imputation_plan")),
         })
         
         # Simple logging if enabled

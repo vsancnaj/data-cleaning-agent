@@ -95,6 +95,67 @@ def fix_data_types(df: pd.DataFrame, min_share: float = 0.9):
     return df, changes
 
 
+def choose_imputation(df: pd.DataFrame, max_missing: float = 0.4):
+    """
+    Pick how to fill the blanks in each column, and the exact value to use.
+
+    Plain Python, so the choice is the same on every run and can be checked.
+    - Numbers: median if the column has outliers or is lopsided (skewed), otherwise mean.
+      Outliers use the IQR rule: below Q1 - 1.5*IQR or above Q3 + 1.5*IQR.
+    - Text: mode (most common value). If 90%+ of values are unique (names, IDs),
+      copying another row's value would be wrong, so blanks become "Unknown".
+    - Dates: left blank. We never invent a date.
+    Columns over `max_missing` are skipped, because they will be dropped.
+
+    Returns
+    -------
+    dict
+        column -> {"method", "value", "reason"}, only for columns with blanks.
+    """
+    plan = {}
+    for col in df.columns:
+        values = df[col].dropna()
+        blanks = int(df[col].isna().sum())
+        if blanks == 0 or values.empty or df[col].isna().mean() > max_missing:
+            continue
+
+        if pd.api.types.is_datetime64_any_dtype(df[col]):
+            plan[col] = {"method": "leave_blank", "value": None, "reason": "dates are never invented"}
+        elif pd.api.types.is_numeric_dtype(df[col]) and not pd.api.types.is_bool_dtype(df[col]):
+            q1, q3 = values.quantile(0.25), values.quantile(0.75)
+            iqr = q3 - q1
+            outliers = int(((values < q1 - 1.5 * iqr) | (values > q3 + 1.5 * iqr)).sum())
+            skew = float(values.skew()) if len(values) > 2 else 0.0
+            if outliers or abs(skew) > 1:
+                why = f"{outliers} outlier(s)" if outliers else f"lopsided data (skew {skew:.1f})"
+                plan[col] = {"method": "median", "value": float(values.median()),
+                             "reason": f"{why}, so the middle value is safer than the average"}
+            else:
+                plan[col] = {"method": "mean", "value": float(values.mean()),
+                             "reason": "no outliers, so the average is fine"}
+        else:
+            if values.nunique() >= 0.9 * len(values):
+                plan[col] = {"method": "constant", "value": "Unknown",
+                             "reason": "mostly unique values (like names), so copying another row would be wrong"}
+            else:
+                plan[col] = {"method": "mode", "value": values.mode().iloc[0],
+                             "reason": "most common value for a category"}
+    return plan
+
+
+def format_imputation_plan(plan: dict) -> str:
+    """Turn the plan into lines for the LLM prompt."""
+    if not plan:
+        return "No column needs filling."
+    lines = []
+    for col, p in plan.items():
+        if p["method"] == "leave_blank":
+            lines.append(f"- {col}: leave blanks as they are")
+        else:
+            lines.append(f"- {col}: fill blanks with {p['value']!r} ({p['method']})")
+    return "\n".join(lines)
+
+
 def _decimals_used(values: pd.Series, max_decimals: int = 6) -> int:
     """How many decimals a column of numbers really uses (50000 -> 0, 4.5 -> 1)."""
     for d in range(max_decimals + 1):
