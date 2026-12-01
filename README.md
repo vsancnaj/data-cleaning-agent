@@ -1,144 +1,211 @@
 # Data Cleaning Agent
 
-An AI-powered data cleaning agent that automatically cleans messy datasets using LangChain and LangGraph. The agent uses an LLM to generate and execute Python code for common data cleaning tasks like handling missing values, removing duplicates, and dropping low-quality columns.
+An AI agent that cleans messy CSV files. An LLM writes the pandas cleaning code, and plain Python fixes data types, decides how to fill blanks, and checks the result. When a check fails, the agent sends the problem back to the LLM and tries again.
 
-## How It Works
+Built with LangChain, LangGraph, pandas and Streamlit, starting from a bootcamp starter project.
 
-The agent follows a simple workflow:
-1. **Analyze**: Examines your dataset structure and identifies data quality issues
-2. **Generate**: Uses an LLM to create custom Python cleaning code based on the data
-3. **Execute**: Runs the generated code to clean your data
-4. **Retry**: Automatically fixes errors if the generated code fails (up to 3 attempts)
+## What I added and why
 
-This approach combines the flexibility of LLMs with the reliability of pandas operations.
+While exploring the starter agent, I noticed that **nobody checked the code the LLM wrote**. If the code crashed, it retried. If the code ran but did the wrong thing, the app still said "Done!".
+
+I found a real example in the first run. The prompt says "remove columns with more than 40% missing values". gpt-4o-mini wrote:
+
+```python
+data_cleaned = data_raw.dropna(thresh=0.4 * len(data_raw), axis=1)
+```
+
+`thresh` means "keep a column with at least this many filled cells". So this keeps columns that are up to **60%** empty. The code ran with no error, so the bug went unnoticed.
+
+That shaped everything below.
+
+### 1. Data type fixing (plain Python)
+
+First I added type rules to the prompt. Then I tested them: on the same file, the LLM wrote different code each run, and only **1 of 6 runs** passed. One run turned every text column (names, cities) into blanks.
+
+So I moved type fixing out of the LLM and into Python. It runs before the LLM, the same way every time:
+
+| Input | Result |
+|---|---|
+| `"$50,000"`, `"1,250.75"` | Number |
+| `"45%"` | Number (0 to 100) |
+| `"2021-03-15"`, `"03/22/2019"` | Date. Day/month order is detected per column; ambiguous dates stay text |
+| `"02134"`, `"0001"` | Stays text, so zip codes and IDs keep their leading zeros |
+| Names, cities, categories | Untouched |
+
+A column only converts when 90% of its filled cells convert. After the fix, **6 of 6 runs** passed.
+
+### 2. Smart filling of blanks (plain Python picks, the LLM applies)
+
+The starter always filled numbers with the mean. In my test file, one age of 250 pulled the mean up, so a blank age became 45. Python now picks a method for each column and explains why:
+
+| Column | Method | Why |
+|---|---|---|
+| Numbers with outliers or lopsided data | Median | One extreme value can't pull it |
+| Other numbers | Mean | |
+| Categories | Mode (most common value) | |
+| Near-unique text (names, emails) | Left blank | Filling would invent data |
+| Dates | Left blank | We never invent a date |
+
+Outliers use the IQR rule (below Q1 minus 1.5×IQR or above Q3 plus 1.5×IQR). Filled values are rounded to match the original data, so a filled age is 33, not 33.06.
+
+### 3. Validation: the agent checks its own work
+
+After every run, Python compares the data before and after.
+
+**Built-in checks.** A failure goes back to the LLM with the exact problem, for another try:
+- Rows removed beyond the duplicates
+- A column dropped under the 40% limit, or kept over it (this catches the `thresh` bug)
+- Existing values changed or erased
+- Numbers or dates turned back into text
+- Blanks filled with something other than the planned value
+
+**Custom rules.** You pick these in the app, with no code. Rule types: number range, allowed values, never blank, unique. They report problems in the data (like an age of 250) and don't change it, because only you know the true value. Rules can be saved to and loaded from `rules.json`.
+
+When you give custom instructions, you are in charge, so built-in failures become warnings.
+
+**Result on the test file:** the LLM wrote the `thresh` bug in 3 of 3 runs. The checker caught it every time, and the LLM fixed it on the first retry.
+
+### 4. A redesigned Streamlit app
+
+- Before/after data quality metrics: rows, columns, blank cells, duplicates
+- Charts: blank % per column, before vs after
+- Sidebar: model, max fix attempts, custom instructions, validation rules
+- Tabs: cleaned data, what changed (type fixes and the fill plan with reasons), checks, charts, and the code the LLM wrote
+- Error handling: empty or unreadable files (including non-UTF-8), a missing API key, agent errors, and failed cleaning no longer shows "Done!"
+- Results stay on screen when you download
+
+### 5. Robustness fixes found in review
+
+- Broken LLM code (a syntax error, or a missing function) now goes to the retry loop instead of crashing the app
+- The log file saves the code that actually ran, including fixes
+- CSVs are read as text first, so leading zeros survive
+
+## How it works
+
+```
+fix data types (Python)
+        ↓
+LLM writes the cleaning code
+        ↓
+run the code  ──crash──→  LLM fixes the code ──┐
+        ↓                                       │
+round filled numbers (Python)                   │
+        ↓                                       │
+validate (Python)  ──check fails──→─────────────┘   (up to 3 fix attempts)
+        ↓
+      done
+```
+
+| File | What it does |
+|---|---|
+| `data_cleaning_agent/data_cleaning_agent.py` | The agent: the LangGraph workflow and the prompts |
+| `data_cleaning_agent/utils.py` | Type fixing, fill plan, rounding, running and fixing LLM code |
+| `data_cleaning_agent/validation.py` | Built-in checks and custom rules |
+| `app.py` | Streamlit interface |
+| `tests/test_agent.py` | 16 tests, using a fake LLM (free, no API key) |
+| `data/sample_data.csv` | Employee sample from the starter |
+| `data/messy_test_data.csv` | My test file: $ amounts, mixed dates, a 50% empty column, an impossible age |
+
+## How I tested it
+
+- **Live runs:** each feature was run 3 times on 2 files with gpt-4o-mini, because the LLM writes different code each time.
+- **Held-out data:** a separate reviewer made 3 messy files I never saw (retail orders, weather stations, a survey) and tested the agent on them. This found the leading-zero and day/month bugs, which are now fixed.
+- **Independent code review** of every change.
+- **Automated tests:** `poetry run pytest` (16 tests, free).
 
 ## Setup
 
 ### Prerequisites
 
-- **Python 3.9 or higher** (3.9, 3.10, 3.11, 3.12, or 3.13) - **Note**: Python 3.9.7 is not supported due to a Streamlit compatibility issue
-- **Poetry** (dependency manager)
-- **OpenAI API Key**
+- **Python 3.9 or higher** (3.9.7 is not supported, due to a Streamlit issue)
+- **Poetry**
+- **An OpenAI API key** (each cleaning run costs a fraction of a cent with gpt-4o-mini)
 
-### Installation Steps
+### Install
 
-1. **Install Poetry** (if not already installed):
-   
-   **Windows (PowerShell)**:
-   ```powershell
-   (Invoke-WebRequest -Uri https://install.python-poetry.org -UseBasicParsing).Content | py -
-   ```
-   
-   **macOS/Linux**:
+1. Install Poetry:
+
+   macOS/Linux:
    ```bash
    curl -sSL https://install.python-poetry.org | python3 -
    ```
-   
-   After installation, restart your terminal. If `poetry` command is not found:
-   - **Windows**: Add `%APPDATA%\Python\Scripts` to your system PATH
-   - **macOS/Linux**: Add `export PATH="$HOME/.local/bin:$PATH"` to your `~/.bashrc` or `~/.zshrc`
+   Windows (PowerShell):
+   ```powershell
+   (Invoke-WebRequest -Uri https://install.python-poetry.org -UseBasicParsing).Content | py -
+   ```
 
-2. **Install dependencies**:
+2. Install dependencies:
    ```bash
    poetry install
    ```
-   
-   This will install all dependencies with the exact versions specified in `poetry.lock`, ensuring consistency across all environments.
 
-3. **Set up your OpenAI API key**:
-   
-   **Windows**:
-   ```powershell
-   copy .env.example .env
-   ```
-   
-   **macOS/Linux**:
-   ```bash
-   cp .env.example .env
-   ```
-   
-   Then edit `.env` and add your OpenAI API key:
+3. Add your API key. Copy `.env.example` to `.env` (`cp .env.example .env`, or `copy` on Windows) and set:
    ```
    OPENAI_API_KEY=sk-your-key-here
    ```
+   `.env` is ignored by git and Docker, so the key stays on your machine.
 
-### Multiple Python Versions?
-
-If you have multiple Python versions installed and want to use a specific one:
-
-```bash
-# Tell Poetry which Python to use
-poetry env use python3.11  # or python3.9, python3.10, python3.12, etc.
-
-# Then install dependencies
-poetry install
-```
-
-Poetry will create a virtual environment with your chosen Python version.
-
-## Usage
-
-### Streamlit Web Interface
-
-The easiest way to use the agent is through the web interface:
+### Run the app
 
 ```bash
 poetry run streamlit run app.py
 ```
 
-Then:
-1. Upload your CSV file
-2. Click "Clean Data"
-3. Download the cleaned dataset
+Pick a sample file or upload a CSV, optionally add rules, then click **Clean Data**.
 
-### Python API
+### Run the tests
 
-For programmatic use or integration into data pipelines:
+```bash
+poetry run pytest
+```
+
+## Docker
+
+Build and run:
+
+```bash
+docker build -t data-cleaning-agent .
+docker run -p 8501:8501 --env-file .env data-cleaning-agent
+```
+
+Then open http://localhost:8501. The key is passed in when the container starts and is never stored in the image. The container runs as a non-root user and reads the port from `PORT` (default 8501).
+
+## Deploy to Render (optional)
+
+1. Push this repo to GitHub.
+2. On Render, create a **Web Service** from the repo. Render detects the `Dockerfile`.
+3. Under **Environment**, add `OPENAI_API_KEY`.
+4. Deploy. Render sets `PORT`, and the container uses it.
+
+On Render's free plan, the service spins down after 15 minutes without traffic, and the next visit takes about a minute to wake it up ([Render docs](https://render.com/docs/free)).
+
+## Python API
 
 ```python
 import pandas as pd
 from langchain_openai import ChatOpenAI
 from data_cleaning_agent import LightweightDataCleaningAgent
 
-# Initialize the agent with an LLM
-llm = ChatOpenAI(model="gpt-4o-mini", temperature=0)
-agent = LightweightDataCleaningAgent(model=llm)
+agent = LightweightDataCleaningAgent(model=ChatOpenAI(model="gpt-4o-mini", temperature=0))
+df = pd.read_csv("your_data.csv", dtype=str)  # text first keeps leading zeros
 
-# Load your messy data
-df = pd.read_csv("your_data.csv")
-
-# Run the cleaning agent
-agent.invoke_agent(data_raw=df)
-
-# Get the cleaned dataset
-cleaned_df = agent.get_data_cleaned()
-
-# Save or use the cleaned data
-cleaned_df.to_csv("cleaned_data.csv", index=False)
-```
-
-**Optional: Provide custom instructions**
-
-```python
-# Give specific cleaning instructions to the agent
 agent.invoke_agent(
     data_raw=df,
-    user_instructions="Remove columns with more than 30% missing values and standardize date formats"
+    user_instructions=None,  # optional extra instructions
+    validation_rules=[{"column": "age", "type": "range", "min": 18, "max": 70}],
 )
+
+cleaned = agent.get_data_cleaned()
+agent.get_data_type_changes()     # which columns were converted
+agent.get_imputation_plan()       # how each column's blanks were filled, and why
+agent.get_validation_report()     # built-in issues and rule results
+agent.get_data_cleaner_function() # the code that ran
 ```
 
-## Project Structure
+## Known limits and next steps
 
-```
-data-cleaning-agent/
-├── data_cleaning_agent/
-│   ├── __init__.py
-│   ├── data_cleaning_agent.py  # Main agent class
-│   └── utils.py                # Utility functions
-├── app.py                      # Streamlit interface
-├── pyproject.toml              # Dependencies configuration
-├── poetry.lock                 # Locked dependency versions
-└── README.md
-```
-
-**Important**: The `poetry.lock` file is committed to ensure all users get identical, tested dependency versions.
+- **Category text is not standardized.** `"austin"`, `"Austin "` and `"AUSTIN"` stay separate values, and typos like `"Portlnad"` stay. This would be the next feature.
+- **Outliers are reported, not removed.** A range rule flags them. Removing them is a judgment call that depends on the data.
+- **Model-prep steps are out of scope:** one-hot encoding and over/undersampling depend on the model you train, so they belong in a later step, not in cleaning.
+- **The LLM's code runs on your machine without a sandbox.** It is shown in the Code tab, so you can read it before trusting the output. Don't run this on sensitive data or as a public service without isolating it.
+- Dates with mixed time zones stay as text.
