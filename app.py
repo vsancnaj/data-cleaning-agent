@@ -9,8 +9,8 @@ import streamlit as st
 from dotenv import find_dotenv, load_dotenv
 
 from data_cleaning_agent import LightweightDataCleaningAgent
-from data_cleaning_agent.utils import BLANK_MARKERS, fix_data_types, standardize_text
-from data_cleaning_agent.validation import find_outliers
+from data_cleaning_agent.utils import BLANK_MARKERS, fix_data_types, fix_impossible_values, standardize_text
+from data_cleaning_agent.validation import PERSONAL, find_outliers, find_possible_duplicate_people
 
 load_dotenv(find_dotenv(usecwd=True))  # the key file in the folder you start the app from
 
@@ -20,6 +20,7 @@ METHOD_WORDS = {
     "median": "the middle value (median)",
     "mean": "the average (mean)",
     "mode": "the most common value (mode)",
+    "unknown": 'the text "Unknown"',
     "leave_blank": "left blank",
 }
 
@@ -78,6 +79,8 @@ def show_metrics(now: dict, before: dict = None):
 
 
 def fmt(value) -> str:
+    if isinstance(value, pd.Timestamp):
+        return value.strftime("%Y-%m-%d") if value == value.normalize() else str(value)
     if isinstance(value, float):
         return f"{value:,.2f}".rstrip("0").rstrip(".")
     return str(value)
@@ -170,6 +173,39 @@ else:
     st.success("Cleaned, and every check passed."
                + (f" The AI fixed its own code {result['retries']} time(s) to get there." if result["retries"] else ""))
 
+st.subheader("✅ Validation")
+st.caption("Python checks the clean data after the AI's code runs. A failed check goes back to the AI to fix.")
+real = standardize_text(fix_data_types(df_raw)[0])[0]  # the raw data tidied like the agent does, so it can be compared
+blank_left = int(df_clean.isna().sum().sum())
+dup_left = int(df_clean.duplicated().sum())
+typo_lines = [c for c in result["type_changes"] if "impossible value" in c or "for 'no value'" in c]
+same_person = find_possible_duplicate_people(df_clean)
+unusual = find_outliers(fix_impossible_values(real)[0][[c for c in df_clean.columns if c in real.columns]])
+unusual = [o for o in unusual if not PERSONAL.search(str(o["column"]))]
+code_fails = [i for i in result["issues"] if i["severity"] == "fail"]
+
+
+def check(ok: bool, text: str, warn: bool = False):
+    st.markdown(("✅ " if ok else ("⚠️ " if warn else "❌ ")) + text)
+
+
+check(blank_left == 0, "No blank cells left." if blank_left == 0 else f"{blank_left} blank cells are still in the data.")
+check(dup_left == 0, "No duplicate rows." if dup_left == 0 else f"{dup_left} duplicate rows are still in the data.")
+check(not same_person, "No name, email or ID appears twice." if not same_person else
+      "Same name, email or ID on more than one row, with different details. Kept, because two people can share a "
+      "name; check these: " + ", ".join(f"**{d['value']}** ({d['rows']} rows)" for d in same_person[:8]), warn=True)
+check(True, "Impossible values fixed: " + "; ".join(typo_lines) + "." if typo_lines else
+      "No impossible values (like an age over 120, a 1 to 5 rating of 7, or a -999 'no value' code).")
+check(not unusual, "No unusual numbers." if not unusual else "Unusual but possible numbers, kept as they are: " + "; ".join(
+      f"**{o['column']}** {', '.join(fmt(v) for v in o['examples'])} (usual range {fmt(o['low'])} to {fmt(o['high'])})"
+      for o in unusual), warn=True)
+check(not code_fails, "The AI's code passed every check: no real values changed, no rows lost, every blank filled as planned."
+      if not code_fails else f"The AI's code still fails {len(code_fails)} check(s): see the details below.")
+if result["issues"]:
+    with st.expander(f"Check details ({len(result['issues'])})"):
+        for issue in result["issues"]:
+            (st.error if issue["severity"] == "fail" else st.warning)(issue["message"])
+
 st.subheader("✨ Clean data")
 show_metrics(quality_metrics(df_clean), before)
 st.dataframe(df_clean, height=350)
@@ -178,15 +214,14 @@ st.download_button("⬇️ Download clean CSV", df_clean.to_csv(index=False),
 
 st.subheader("🔍 What the agent did")
 dropped = [c for c in df_raw.columns if c not in df_clean.columns]
-steps = [f"Removed **{len(df_raw) - len(df_clean)}** rows that were exact copies of another row. "
-         "(If the same person appears twice with different details, both rows are kept for you to check.)"]
+steps = [f"Removed **{len(df_raw) - len(df_clean)}** duplicate rows (exact copies, or copies with some cells blank)."]
 steps.append(f"Dropped columns more than 40% empty: **{', '.join(dropped)}**." if dropped
              else "No column was more than 40% empty, so none were dropped.")
 def describe_change(line: str) -> str:
     """Turn 'age: text -> number' into a plain sentence. Column names may contain ':'."""
     col = max((c for c in df_raw.columns if line.startswith(f"{c}: ")), key=len, default=None)
     if col is None:
-        return line
+        return line.split(": ", 1)[-1].capitalize() + "."
     what = line[len(col) + 2:]
     if what.startswith("text -> "):
         return f"Changed **{col}** from text to {what[len('text -> '):]}."
@@ -196,7 +231,8 @@ def describe_change(line: str) -> str:
 
 
 steps += [describe_change(c) for c in result["type_changes"]
-          if not any(c.startswith(f"{d}: ") for d in dropped)]
+          if not any(c.startswith(f"{d}: ") for d in dropped) and "impossible value" not in c and "for 'no value'" not in c
+          and not c.startswith("rows: ")]
 for col, p in result["plan"].items():
     if col in dropped:
         continue
@@ -212,11 +248,14 @@ for col, p in result["plan"].items():
         value = landed.iloc[0]
         value = value.item() if hasattr(value, "item") else value
         part = "" if len(landed) == len(rows) else f" ({len(landed)} of {len(rows)}, the rest are still blank)"
-        steps.append(f"Filled blanks in **{col}** with {METHOD_WORDS[p['method']]}, **{fmt(value)}**{part}: {p['reason']}.")
+        if p["method"] == "unknown":
+            steps.append(f"Filled blanks in **{col}** with **Unknown**{part}: {p['reason']}.")
+        else:
+            words = "the middle date" if isinstance(value, pd.Timestamp) else METHOD_WORDS[p["method"]]
+            steps.append(f"Filled blanks in **{col}** with {words}, **{fmt(value)}**{part}: {p['reason']}.")
 st.markdown("\n".join(f"- {s}" for s in steps))
 
 st.subheader("📈 Before vs after")
-real = standardize_text(fix_data_types(df_raw)[0])[0]  # the raw data tidied like the agent does, so it can be compared
 COLORS = ["#9ca3af", "#7c3aed"]  # grey = your file, purple = clean data
 st.caption("Grey = your file. Purple = clean data.")
 c1, c2 = st.columns(2)
@@ -228,9 +267,6 @@ with c2:
     st.markdown("**Rows, empty cells and duplicate rows**")
     st.bar_chart(pd.DataFrame({"1. your file": before, "2. clean data": quality_metrics(df_clean)}).drop("Columns"),
                  stack=False, height=300, color=COLORS)
-
-
-PERSONAL = re.compile(r"name|email|phone|address|(^|[^a-z])id([^a-z]|$)", re.IGNORECASE)
 
 
 def kind(col: pd.Series) -> str:
@@ -281,23 +317,6 @@ else:
         table = pd.crosstab(df_clean[y], df_clean[x])
         st.bar_chart(table, horizontal=True, height=320)
         st.caption(f"How many rows have each {y}, split by {x}.")
-
-st.caption("⚠️ Values that look unusual (not changed, only you know if they are mistakes)")
-# Judge only the real values, before blanks were filled (filled values narrow the usual range)
-outliers = find_outliers(real[[c for c in df_clean.columns if c in real.columns]])
-if outliers:
-    for o in outliers:
-        st.markdown(f"- **{o['column']}**: {o['count']} value(s) outside the usual range "
-                    f"({fmt(o['low'])} to {fmt(o['high'])}), e.g. {', '.join(fmt(v) for v in o['examples'])}")
-else:
-    st.markdown("Nothing unusual found in the number columns.")
-
-with st.expander(f"✅ Checks ({len(result['issues'])} notes)" if result["issues"] else "✅ Checks (all passed)"):
-    st.caption("Python compares the data before and after. A failure goes back to the AI to fix.")
-    if not result["issues"]:
-        st.markdown("Rows, columns, existing values, types and filled values are all as planned.")
-    for issue in result["issues"]:
-        (st.error if issue["severity"] == "fail" else st.warning)(issue["message"])
 
 with st.expander("🐍 The code the AI wrote"):
     st.caption("It runs on your machine, so read it before trusting it.")

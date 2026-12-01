@@ -28,15 +28,15 @@ def fake_code(body: str) -> str:
 # Follows the fill plan for the messy file, computing each value from the data
 GOOD = fake_code(
     "    df = df.loc[:, df.isna().mean() <= 0.4]\n"
-    "    for col, how in {'age': 'median', 'salary': 'mean', 'rating': 'mean'}.items():\n"
+    "    for col, how in {'age': 'mean', 'salary': 'mean', 'rating': 'mean', 'hire_date': 'median'}.items():\n"
     "        df[col] = df[col].fillna(getattr(df[col], how)())\n"
     "    df['city'] = df['city'].fillna(df['city'].mode()[0])\n"
     "    df = df.drop_duplicates()"
 )
 # The real bug gpt-4o-mini wrote: thresh keeps columns up to 60% empty
 THRESH_BUG = GOOD.replace("df.loc[:, df.isna().mean() <= 0.4]", "df.dropna(thresh=0.4 * len(df), axis=1)")
-# Fills age with the average, which the 250 outlier pulls up to 45
-USES_MEAN = GOOD.replace("{'age': 'median'", "{'age': 'mean'")
+# Fills age with the most common value instead of the planned average
+WRONG_FILL = GOOD.replace("{'age': 'mean'", "{'age': 'max'")
 SYNTAX_ERROR = "```python\ndef data_cleaner(data_raw)\n    return data_raw\n```"
 
 
@@ -55,7 +55,9 @@ def test_good_code_passes_first_time():
     cleaned = agent.get_data_cleaned()
     assert "bonus" not in cleaned.columns  # 50% empty, dropped
     charlie = cleaned[cleaned["name"] == "Charlie Davis"].iloc[0]
-    assert charlie["age"] == 34  # median, not the outlier-pulled mean
+    assert charlie["age"] == 36  # the average once the impossible 250 is treated as a typo
+    assert int(cleaned.isna().sum().sum()) == 0  # no blank cells left
+    assert 250 not in cleaned["age"].tolist()
 
 
 def test_thresh_bug_is_caught_and_fixed():
@@ -64,8 +66,8 @@ def test_thresh_bug_is_caught_and_fixed():
     assert agent.response["data_cleaner_error"] is None
 
 
-def test_mean_instead_of_median_is_caught():
-    agent = run([USES_MEAN, GOOD])
+def test_wrong_fill_value_is_caught():
+    agent = run([WRONG_FILL, GOOD])
     assert agent.response["retry_count"] == 1
 
 
@@ -85,7 +87,7 @@ def test_custom_rules_are_reported():
     rules = [{"column": "age", "type": "range", "min": 18, "max": 70},
              {"column": "department", "type": "allowed_values", "values": ["Sales", "Marketing", "IT", "HR"]}]
     report = run([GOOD], validation_rules=rules).get_validation_report()
-    assert [r["bad_rows"] for r in report["rules"]] == [1, 1]  # age 250, "Finance"
+    assert [r["bad_rows"] for r in report["rules"]] == [0, 1]  # age 250 was already fixed as a typo; "Finance"
 
 
 # ---------- data types ----------
@@ -133,9 +135,9 @@ def test_median_when_outliers_mean_otherwise():
     assert plan["score"]["method"] == "mean"
 
 
-def test_unique_text_is_left_blank():
+def test_unique_text_gets_unknown():
     df = pd.DataFrame({"email": [f"p{i}@x.com" for i in range(12)] + [None]})
-    assert choose_imputation(df)["email"]["method"] == "leave_blank"
+    assert choose_imputation(df)["email"]["method"] == "unknown"
 
 
 def test_rounding_only_touches_filled_cells():
@@ -183,13 +185,13 @@ def test_ids_and_unique_names_are_never_invented():
     df = pd.DataFrame({"emp_id": [1001.0, 1002.0, None, 1004.0], "name": ["Zoe", "Amy", None, "Bob"],
                        "score": [5.0, 6.0, 7.0, 8.0]})
     plan = choose_imputation(df)
-    assert plan["emp_id"]["method"] == "leave_blank"
-    assert plan["name"]["method"] == "leave_blank"
+    assert plan["emp_id"]["method"] == "unknown"
+    assert plan["name"]["method"] == "unknown"
 
 
 def test_categories_with_many_blanks_are_not_guessed():
     df = pd.DataFrame({"insured": ["yes", "no", "no", None, None, "yes", "no", None, "no", "yes"]})
-    assert choose_imputation(df)["insured"]["method"] == "leave_blank"  # 30% blank
+    assert choose_imputation(df)["insured"]["method"] == "unknown"  # 30% blank: too many to guess
 
 
 def test_phone_numbers_and_times_stay_text():
@@ -232,7 +234,7 @@ def test_counts_are_not_mistaken_for_ids():
     df = pd.DataFrame({"Number of Employees": [10.0, 25.0, 30.0, None, 40.0], "paid": [1.0, 2.0, 3.0, None, 5.0],
                        "Order ID": [1.0, 2.0, 3.0, None, 5.0], "userId": [1.0, 2.0, 3.0, None, 5.0]})
     methods = {c: p["method"] for c, p in choose_imputation(df).items()}
-    assert methods == {"Number of Employees": "mean", "paid": "mean", "Order ID": "leave_blank", "userId": "leave_blank"}
+    assert methods == {"Number of Employees": "mean", "paid": "mean", "Order ID": "unknown", "userId": "unknown"}
 
 
 def test_codes_with_digits_keep_their_spelling():
@@ -242,3 +244,43 @@ def test_codes_with_digits_keep_their_spelling():
 
 def test_space_only_cell_does_not_block_a_number_column():
     assert fix_data_types(pd.DataFrame({"n": ["1", "2", "  ", "4", "5"]}))[0]["n"].dtype == "float64"
+
+
+# ---------- no blanks, no copies, no impossible values ----------
+
+def test_impossible_values_become_typos():
+    from data_cleaning_agent.utils import fix_impossible_values
+    df = pd.DataFrame({"rating": [4.0, 3.5, 5.0, 7.0, 50.0, 4.5, 2.0, 3.0, 4.0, 5.0, 1.0],
+                       "age": [30.0, 250.0, 40.0, 41.0, 42.0, 43.0, 44.0, 45.0, 46.0, 47.0, 48.0],
+                       "salary": [50000.0, 900000.0, 51000.0, 52000.0, 53000.0, 54000.0, 55000.0, 56000.0, 57000.0, 58000.0, 59000.0]})
+    fixed, changes = fix_impossible_values(df)
+    assert fixed["rating"].isna().sum() == 2 and fixed["age"].isna().sum() == 1
+    assert fixed["salary"].notna().all()  # a big salary is unusual, not impossible: kept and only flagged
+
+
+def test_rows_that_differ_only_by_blanks_are_one_row():
+    from data_cleaning_agent.utils import remove_near_duplicates
+    df = pd.DataFrame({"name": ["Grace Lee", "Grace Lee", "Bo"], "age": [30.0, None, 30.0], "city": ["Austin", "Austin", "Austin"]})
+    out, changes = remove_near_duplicates(df)
+    assert out["name"].tolist() == ["Grace Lee", "Bo"] and out["age"].notna().all() and changes
+
+
+def test_blanks_left_behind_fail():
+    before = pd.DataFrame({"age": [30.0, None, 40.0, 50.0]})
+    plan = {"age": {"method": "mean", "value": 40.0, "reason": ""}}
+    assert any(i["check"] == "blanks_left" and i["severity"] == "fail" for i in check_cleaning(before, before, imputation_plan=plan))
+
+
+def test_no_value_codes_and_exam_scores():
+    from data_cleaning_agent.utils import fix_impossible_values
+    df = pd.DataFrame({"price": [10.0, 12.0, 11.0, 9999999.0, 10.5, 12.5, 9.0, 11.5, 10.0, 13.0], "temp_c": [20.0, 21.0, 19.5, -999.0, 22.0, 20.5, 21.5, 19.0, 20.0, 22.5],
+                       "midterm": [71.0, 80.0, 850.0, 65.0, 90.0, 78.0, -5.0, 88.0, 70.0, 75.0]})
+    fixed, _ = fix_impossible_values(df)
+    assert fixed["temp_c"].isna().sum() == 1 and fixed["midterm"].isna().sum() == 2 and fixed["price"].isna().sum() == 1
+
+
+def test_repeating_first_names_are_not_duplicate_people():
+    from data_cleaning_agent.validation import find_possible_duplicate_people
+    assert not find_possible_duplicate_people(pd.DataFrame({"first_name": ["Amir", "Amir", "Li", "Li", "Tom"] * 3}))
+    unique_names = [f"Person {i}" for i in range(20)] + ["Person 3"]
+    assert find_possible_duplicate_people(pd.DataFrame({"name": unique_names}))[0]["value"] == "Person 3"

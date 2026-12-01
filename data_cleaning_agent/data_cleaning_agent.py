@@ -11,6 +11,8 @@ from langgraph.graph import StateGraph, END
 
 from .utils import (
     standardize_text,
+    fix_impossible_values,
+    remove_near_duplicates,
     PythonOutputParser,
     get_dataframe_summary,
     execute_agent_code,
@@ -239,7 +241,9 @@ def make_lightweight_data_cleaning_agent(
         df = pd.DataFrame.from_dict(state.get("data_raw"))
         df_typed, changes = fix_data_types(df)
         df_typed, text_changes = standardize_text(df_typed)  # "er", "ER " -> one spelling
-        changes += text_changes
+        df_typed, range_changes = fix_impossible_values(df_typed)  # age 250, a 1-5 rating of 50 -> blank
+        df_typed, row_changes = remove_near_duplicates(df_typed)  # the same row, once with blanks
+        changes += text_changes + range_changes + row_changes
         return {
             "data_typed": df_typed.to_dict(),
             "data_type_changes": changes,

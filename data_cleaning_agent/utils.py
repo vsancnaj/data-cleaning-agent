@@ -125,6 +125,9 @@ def fix_data_types(df: pd.DataFrame, min_share: float = 0.9):
             if text.str.match(LEADING_ZERO).any():
                 changes.append(f"{col}: kept as text (leading zeros, like a zip code or ID)")
                 continue
+            if ID_NAME.search(str(col)) or CAMEL_ID.search(str(col)):
+                changes.append(f"{col}: kept as text (an ID: you never add up or average IDs)")
+                continue
             if text.str.match(LONG_DIGITS).all():
                 changes.append(f"{col}: kept as text (long digit codes, like phone or account numbers)")
                 continue
@@ -203,6 +206,95 @@ def standardize_text(df: pd.DataFrame):
     return df, changes
 
 
+RANGE_BY_NAME = [  # (pattern in the column name, lowest, highest): limits nobody can be outside
+    (re.compile(r"(^|[^a-z])age([^a-z]|$)", re.IGNORECASE), 0, 120),
+    (re.compile(r"percent|pct|%", re.IGNORECASE), 0, 100),
+]
+SCALE_NAME = re.compile(r"rating|score|stars|grade|satisfaction|exam|midterm|final|test|quiz", re.IGNORECASE)
+NO_VALUE_CODE = re.compile(r"^-?9{3,}(\.0+)?$")  # -999, 9999, 9999999: codes for "no value", not numbers
+
+
+def _valid_range(col_name: str, values: pd.Series):
+    """Work out the range a column must be in, or None. Rating-like columns use the scale most values fit (1-5, 1-10, 0-100)."""
+    for pattern, low, high in RANGE_BY_NAME:
+        if pattern.search(str(col_name)):
+            return low, high
+    if SCALE_NAME.search(str(col_name)) and (values >= 0).mean() >= 0.8:
+        for high in (5, 10, 100):
+            if ((values >= 0) & (values <= high)).mean() >= 0.8:  # most values fit; the rest are typos
+                return (1 if (values >= 1).mean() >= 0.8 and high <= 10 else 0), high
+    return None
+
+
+def fix_impossible_values(df: pd.DataFrame):
+    """
+    Numbers outside the range a column must be in (an age of 250, a 1-5 rating of 7 or 50)
+    are typos. They become blank, so they are filled like any other blank.
+
+    Returns
+    -------
+    (pd.DataFrame, list of str)
+    """
+    df = df.copy()
+    changes = []
+    for col in df.select_dtypes("number").columns:
+        values = df[col].dropna()
+        if values.empty or pd.api.types.is_bool_dtype(values):
+            continue
+        # "No value" codes like -999 or 9999999, when far outside the rest of the column
+        q1, q3 = values.quantile(0.25), values.quantile(0.75)
+        far = (df[col] < q1 - 3 * (q3 - q1)) | (df[col] > q3 + 3 * (q3 - q1))
+        code = df[col].notna() & far & df[col].map(lambda v: pd.notna(v) and float(v).is_integer() and bool(NO_VALUE_CODE.match(str(int(v)))))
+        if code.any():
+            shown = ", ".join((f"{float(v):,.0f}" if float(v).is_integer() else f"{float(v):,}") for v in df.loc[code, col].drop_duplicates().head(5))
+            df.loc[code, col] = float("nan")
+            changes.append(f"{col}: {int(code.sum())} value(s) ({shown}) are codes for 'no value', "
+                           "so they were treated as blank and filled")
+            values = df[col].dropna()
+            if values.empty:
+                continue
+        limits = _valid_range(col, values)
+        if limits is None:
+            continue
+        low, high = limits
+        bad = df[col].notna() & ((df[col] < low) | (df[col] > high))
+        if bad.any():
+            shown = ", ".join((f"{float(v):,.0f}" if float(v).is_integer() else f"{float(v):,}") for v in df.loc[bad, col].drop_duplicates().head(5))
+            df.loc[bad, col] = float("nan")
+            changes.append(f"{col}: {int(bad.sum())} impossible value(s) ({shown}) are outside {low} to {high}, "
+                           "so they were treated as typos and filled like a blank")
+    return df, changes
+
+
+def remove_near_duplicates(df: pd.DataFrame, max_rows: int = 20000):
+    """
+    Remove rows that are copies of another row except for blank cells
+    (Grace Lee twice, once with her age missing). The most complete row is kept.
+
+    Returns
+    -------
+    (pd.DataFrame, list of str)
+    """
+    if len(df) > max_rows or not df.isna().any().any():
+        return df, []
+    filled = df.notna().sum(axis=1)
+    order = filled.sort_values(ascending=False, kind="stable").index  # most complete first
+    kept, dropped = [], []
+    for i in order:
+        row = df.loc[i]
+        cols = row.index[row.notna()]
+        is_copy = False
+        for k in kept:
+            other = df.loc[k, cols]
+            if other.notna().all() and (other.astype(str) == row[cols].astype(str)).all():
+                is_copy = True
+                break
+        (dropped if is_copy and row.isna().any() else kept).append(i)
+    if not dropped:
+        return df, []
+    return df.drop(index=dropped), [f"rows: removed {len(dropped)} row(s) that copied another row except for blank cells"]
+
+
 def choose_imputation(df: pd.DataFrame, max_missing: float = 0.4, max_guess: float = 0.15):
     """
     Pick how to fill the blanks in each column, and the exact value to use.
@@ -230,10 +322,12 @@ def choose_imputation(df: pd.DataFrame, max_missing: float = 0.4, max_guess: flo
             continue
 
         if pd.api.types.is_datetime64_any_dtype(df[col]):
-            plan[col] = {"method": "leave_blank", "value": None, "reason": "dates are never invented"}
+            middle = values.median().normalize()  # the same value df[col].median() gives, without the time
+            plan[col] = {"method": "median", "value": middle,
+                         "reason": "the middle date, so no row is left without one"}
         elif pd.api.types.is_numeric_dtype(df[col]) and (ID_NAME.search(str(col)) or CAMEL_ID.search(str(col))) and values.is_unique:
-            plan[col] = {"method": "leave_blank", "value": None,
-                         "reason": "it looks like an ID (unique values, named like an ID), so filling would invent one"}
+            plan[col] = {"method": "unknown", "value": "Unknown",
+                         "reason": "it looks like an ID, so a made-up number would be wrong"}
         elif pd.api.types.is_numeric_dtype(df[col]) and not pd.api.types.is_bool_dtype(df[col]):
             q1, q3 = values.quantile(0.25), values.quantile(0.75)
             iqr = q3 - q1
@@ -248,11 +342,11 @@ def choose_imputation(df: pd.DataFrame, max_missing: float = 0.4, max_guess: flo
                              "reason": "no outliers, so the average is fine"}
         else:
             if values.nunique() >= 0.9 * len(values) and (len(values) >= 10 or values.is_unique):
-                plan[col] = {"method": "leave_blank", "value": None,
-                             "reason": "almost every value is unique (like names or emails), so filling would invent data"}
+                plan[col] = {"method": "unknown", "value": "Unknown",
+                             "reason": "almost every value is unique (like names or emails), so copying another row's would be wrong"}
             elif df[col].isna().mean() > max_guess:
-                plan[col] = {"method": "leave_blank", "value": None,
-                             "reason": f"{df[col].isna().mean():.0%} blank is too many to fill with one common value"}
+                plan[col] = {"method": "unknown", "value": "Unknown",
+                             "reason": f"{df[col].isna().mean():.0%} blank is too many to guess with the most common value"}
             else:
                 value = values.mode().iloc[0]
                 plan[col] = {"method": "mode", "value": value.item() if hasattr(value, "item") else value,
@@ -270,7 +364,7 @@ def format_imputation_plan(plan: dict) -> str:
             lines.append(f"- {col}: leave blanks as they are")
         else:
             how = {"median": f"df['{col}'].median()", "mean": f"df['{col}'].mean()",
-                   "mode": f"df['{col}'].mode()[0]"}[p["method"]]
+                   "mode": f"df['{col}'].mode()[0]", "unknown": "the text 'Unknown'"}[p["method"]]
             lines.append(f"- {col}: fill blanks with the {p['method']}, computed from the data: {how}")
     return "\n".join(lines)
 

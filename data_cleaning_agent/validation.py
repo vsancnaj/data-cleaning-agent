@@ -20,6 +20,8 @@ Two kinds of checks:
     {"column": "employee_id", "type": "unique"}
 """
 
+import re
+
 import pandas as pd
 
 from .utils import decimals_used
@@ -110,7 +112,8 @@ def check_cleaning(before: pd.DataFrame, after: pd.DataFrame, max_missing: float
         left = int(after[col].isna().sum())
         planned_blank = (imputation_plan or {}).get(col, {}).get("method") == "leave_blank"
         if left and not planned_blank:
-            issues.append(_issue("warn", "blanks_left", col, f"Column '{col}' still has {left} blank cells."))
+            issues.append(_issue(severity, "blanks_left", col,
+                f"Column '{col}' still has {left} blank cells. Every blank must be filled using the plan."))
 
     if not labels_kept:
         issues.append(_issue("warn", "not_checked", None,
@@ -153,6 +156,9 @@ def _check_imputation(before, after, plan, severity):
             tolerance = 0.5 * 10 ** -decimals_used(before[col].dropna()) + 1e-9
             numbers = pd.to_numeric(filled, errors="coerce")
             wrong = numbers.isna() | ((numbers - expected).abs() > tolerance)
+        elif isinstance(expected, pd.Timestamp):  # dates: compare the day (filled dates lose their time)
+            days = pd.to_datetime(filled, errors="coerce")
+            wrong = days.isna() | (days.dt.normalize() != expected.normalize())
         else:
             wrong = filled.astype(str) != str(expected)
         if wrong.any():
@@ -160,6 +166,32 @@ def _check_imputation(before, after, plan, severity):
             issues.append(_issue(severity, "fill_wrong", col,
                 f"Column '{col}': blanks should be filled with {expected!r} ({p['method']}), but got {got!r}."))
     return issues
+
+
+PERSONAL = re.compile(r"name|email|phone|address|(^|[^a-z])id([^a-z]|$)", re.IGNORECASE)
+
+
+def find_possible_duplicate_people(df: pd.DataFrame):
+    """
+    The same name, email or ID on more than one row, with different details.
+    Not removed: two people can share a name. Reported so the user can check.
+
+    Returns
+    -------
+    list of dict: column, value, rows (how many)
+    """
+    found = []
+    for col in df.columns:
+        if not PERSONAL.search(str(col)) or df[col].dtype.kind not in "OSU":
+            continue
+        values = df[col].dropna()
+        values = values[values.astype(str).str.lower() != "unknown"]
+        if values.empty or values.nunique() < 0.9 * len(values):
+            continue  # values repeat on purpose here (first names, a sensor's readings): only check columns meant to be unique
+        counts = values.value_counts()
+        for value, n in counts[counts > 1].items():
+            found.append({"column": col, "value": value, "rows": int(n)})
+    return found
 
 
 def find_outliers(df: pd.DataFrame, min_values: int = 5):
@@ -179,6 +211,8 @@ def find_outliers(df: pd.DataFrame, min_values: int = 5):
             continue
         q1, q3 = values.quantile(0.25), values.quantile(0.75)
         low, high = q1 - 1.5 * (q3 - q1), q3 + 1.5 * (q3 - q1)
+        if values.min() >= 0:
+            low = max(low, 0)  # prices, counts: the usual range never goes below 0
         odd = values[(values < low) | (values > high)]
         if len(odd):
             found.append({"column": col, "count": len(odd), "low": low, "high": high,

@@ -38,35 +38,54 @@ So I moved type fixing out of the LLM and into Python. It runs before the LLM, t
 
 A column only converts when 90% of its filled cells convert. After the fix, **6 of 6 runs** passed.
 
-### 2. Smart filling of blanks (plain Python picks, the LLM applies)
+### 2. No impossible values, no copies, no blanks (plain Python)
 
-The starter always filled numbers with the mean. In my test file, one age of 250 pulled the mean up, so a blank age became 45. Python now picks a method for each column and explains why:
+The goal: the clean file has **no blank cells, no duplicate rows and no impossible values**, without the user writing rules. Python works these out from the data before the LLM sees it:
+
+**Impossible values become blanks, then get filled:**
+
+| Column | Range | Example caught |
+|---|---|---|
+| Named like age | 0 to 120 | age 250, 420 |
+| Named like percent | 0 to 100 | |
+| Named like rating, score, grade, exam | The scale most values fit (1 to 5, 1 to 10 or 0 to 100) | rating 7 or 50 on a 1 to 5 scale, a midterm of 850 or -5 |
+| Any number column | "No value" codes like -999 or 9999999, when far from the rest | temp -999, price 9,999,999 |
+
+Big but possible numbers (a 2,300 temperature, a $1,250 product) are kept and flagged, because only the user knows if they are mistakes.
+
+**Copies:** rows that are copies except for blank cells (the same person twice, once with a missing age) become one row, keeping the most complete one. The LLM removes exact copies.
+
+**Every blank gets filled.** Python picks the method per column and explains why:
 
 | Column | Method | Why |
 |---|---|---|
 | Numbers with outliers or lopsided data | Median | One extreme value can't pull it |
 | Other numbers | Mean | |
+| Dates | The middle date | |
 | Categories, up to 15% blank | Mode (most common value) | |
-| Categories, over 15% blank | Left blank | One common value would be a guess for too many rows (an insurance status, a letter grade) |
-| Near-unique text (names, emails) | Left blank | Filling would invent data |
-| ID numbers (unique, named like an ID) | Left blank | Filling would invent an ID |
-| Dates | Left blank | We never invent a date |
+| Categories, over 15% blank | "Unknown" | One common value would be a guess for too many rows (an insurance status, a letter grade) |
+| Near-unique text (names, emails), IDs | "Unknown" | Copying another row's name or ID would be wrong |
 
-Outliers use the IQR rule (below Q1 minus 1.5×IQR or above Q3 plus 1.5×IQR). Python picks the method; the LLM's code computes the value from the data (`df['age'].median()`), it never pastes a number. Filled values are rounded to match the original data, so a filled age is 33, not 33.06.
+Python picks the method; the LLM's code computes the value from the data (`df['age'].median()`), it never pastes a number. Filled values are rounded to match the original data, so a filled age is 33, not 33.06. Columns over 40% blank are dropped.
 
 ### 3. Validation: the agent checks its own work
 
-After every run, Python compares the data before and after.
+After every run, Python checks the clean data. The app shows the result as a checklist right under the cleaning result:
 
-**Built-in checks.** A failure goes back to the LLM with the exact problem, for another try:
+- ✅ No blank cells left
+- ✅ No duplicate rows
+- ✅ No name, email or ID twice (only checked on columns meant to be unique; first names or a sensor's readings repeat on purpose). Two rows for the same name with different details are kept and listed, since two people can share a name
+- ✅ Impossible values fixed (listed)
+- ⚠️ Unusual but possible numbers (listed, not changed)
+- ✅ The AI's code passed every check
+
+**Checks on the AI's code.** A failure goes back to the LLM with the exact problem, for another try:
 - Rows removed beyond the duplicates (including rows that became twins once their blanks were filled)
-- Duplicate rows left behind
+- Duplicate rows or blank cells left behind
 - A column dropped under the 40% limit, or kept over it (this catches the `thresh` bug)
 - Existing values changed or erased
 - Numbers or dates turned back into text
 - Blanks filled with something other than the planned value
-
-**Unusual values.** After cleaning, the app lists numbers far outside a column's usual range (IQR rule), like an age of 250. They are flagged, not changed, because only you know if 250 is a typo or real. You don't set anything up: it runs on every file.
 
 **Result on the test file:** the LLM wrote the `thresh` bug in 3 of 3 runs. The checker caught it every time, and the LLM fixed it on the first retry. On a new file it once kept the bug through 3 retries, so the prompt now spells out the exact logic (`data_raw.isna().mean() <= 0.4`). After that: 6 of 6 files passed on the first try.
 
@@ -79,8 +98,9 @@ My first version had many knobs: custom instructions, a rules builder, save/load
 3. **Click Clean my data.**
 4. **Get the clean data:** the same metrics with before/after changes, the table, and a download button.
 5. **What the agent did, in plain words:** rows removed, columns dropped, types changed, and how each column's blanks were filled and why.
-6. **Charts and flags:** empty cells and duplicates before vs after (grey = your file, purple = clean data), a "compare two columns" chart (age vs salary as dots, salary by department as averages, with filled values marked), and the unusual values.
-7. **Checks and code** in folded sections, for anyone who wants to look under the hood.
+6. **Validation checklist** right under the result (see above).
+7. **Charts and flags:** empty cells and duplicates before vs after (grey = your file, purple = clean data), a "compare two columns" chart (age vs salary as dots, salary by department as averages, with filled values marked), and the unusual values.
+8. **The code** in a folded section, for anyone who wants to look under the hood.
 
 The sidebar keeps only the model and the max fix attempts.
 
@@ -118,7 +138,7 @@ validate (Python)  ──check fails──→───────────�
 | `data_cleaning_agent/utils.py` | Type fixing, fill plan, rounding, running and fixing LLM code |
 | `data_cleaning_agent/validation.py` | Built-in checks, unusual-value flags, custom rules (API) |
 | `app.py` | Streamlit interface |
-| `tests/test_agent.py` | 27 tests, using a fake LLM (free, no API key) |
+| `tests/test_agent.py` | 32 tests, using a fake LLM (free, no API key) |
 | `data/sample_data.csv` | Employee sample from the starter |
 | `data/messy_test_data.csv` | My test file: $ amounts, mixed dates, a 50% empty column, an impossible age |
 
@@ -127,7 +147,7 @@ validate (Python)  ──check fails──→───────────�
 - **Live runs:** each feature was run 3 times on 2 files with gpt-4o-mini, because the LLM writes different code each time.
 - **Held-out data:** separate reviewers made 7 messy files I never saw (retail orders, weather stations, a survey, hospital visits, products, grades, sensors), wrote the right answers first, then tested the agent. This found the leading-zero, day/month, invented-category and spelling bugs, which are now fixed.
 - **Independent code review** of every change.
-- **Automated tests:** `poetry run pytest` (27 tests, free).
+- **Automated tests:** `poetry run pytest` (32 tests, free).
 
 ## Setup
 
@@ -224,7 +244,7 @@ agent.get_data_cleaner_function() # the code that ran
 - **Codes keep their exact spelling.** `aB12` and `AB12` stay separate, since they can be different products. Words like `mg` / `MG` are unified.
 - **Rare separator mix-ups.** A one-line file with both commas and tabs in its header can be misread.
 - **"NA" counts as blank** (pandas' default), so a country column with Namibia would lose it.
-- **Outliers are flagged, not removed.** Removing them is a judgment call that depends on the data.
+- **Big but possible numbers are flagged, not changed.** Removing them is a judgment call that depends on the data.
 - **Model-prep steps are out of scope:** one-hot encoding and over/undersampling depend on the model you train, so they belong in a later step, not in cleaning.
 - **The LLM's code runs on your machine without a sandbox.** It is shown in the app under "The code the AI wrote", so you can read it before trusting the output. Don't run this on sensitive data or as a public service without isolating it.
 - Dates with mixed time zones stay as text.
