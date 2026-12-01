@@ -5,13 +5,13 @@ import os
 
 import pandas as pd
 import streamlit as st
-from dotenv import load_dotenv
+from dotenv import find_dotenv, load_dotenv
 
 from data_cleaning_agent import LightweightDataCleaningAgent
 from data_cleaning_agent.utils import BLANK_MARKERS, fix_data_types, standardize_text
 from data_cleaning_agent.validation import find_outliers
 
-load_dotenv()
+load_dotenv(find_dotenv(usecwd=True))  # the key file in the folder you start the app from
 
 st.set_page_config(page_title="Data Cleaning Agent", page_icon="🧹", layout="wide")
 
@@ -122,13 +122,14 @@ if load_error:
 st.subheader("📊 Your data")
 before = quality_metrics(df_raw)
 show_metrics(before)
-left, right = st.columns(2)
-with left:
-    st.caption("Blank % per column")
-    st.bar_chart(missing_by_column(df_raw), horizontal=True, height=250)
-with right:
-    st.caption("Preview (empty cells show as None)")
+st.caption("Blank % per column")
+st.bar_chart(missing_by_column(df_raw), horizontal=True, height=220)
+with st.expander("Your file before cleaning (empty cells show as None)"):
     st.dataframe(df_raw, height=250)
+
+if not has_key:
+    st.error("The Clean button is off because no OpenAI key was found. "
+             "Add OPENAI_API_KEY to the key file in this folder (see the README), then restart the app.")
 
 if st.button("🧹 Clean my data", type="primary", disabled=not has_key):
     with st.status("Cleaning...", expanded=True) as status:
